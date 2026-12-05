@@ -1,8 +1,9 @@
-"""Retype lyric letters in clean type (--retype).
+"""Retype lyric letters in clean type (step "retype").
 
 A blurred typewriter "e" and "o" differ only by the bar of the "e", which no
 amount of averaging brings back. This step reads each lyric word and sets it
-again in Courier Bold, as vector text, where the scanned word was.
+again in Courier Bold (embedded Nimbus Mono PS), as vector text, where the
+scanned word was.
 
 Deciding the letters is the whole risk: OCR alone reads this face's "e" as
 "o" constantly. So letters are decided per *shape group*, not per mark.
@@ -11,8 +12,8 @@ in one group, and the shape tests were right in every case checked), so each
 group gets the one letter that makes all of its words, together, most likely
 English:
 
-    score(letter) = sum over the group's occurrences of
-                    zipf(word with that letter) - FIX_PENALTY if OCR read otherwise
+    score(letter) = sum over the group's words of zipf(word with that letter)
+                    - FIX_PENALTY for each mark OCR read otherwise
 
 The "e" group scores "the", "here", "been", "year" as "e" against "tho",
 "horo", "boon", "yoar" as "o". Marks in no group are decided the same way
@@ -27,6 +28,7 @@ considered; titles, chord symbols and the copyright line are left alone.
 """
 from __future__ import annotations
 
+import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -36,20 +38,51 @@ from scipy import ndimage
 
 import lexicon
 
-FONT = "cobo"            # PDF base-14 Courier-Bold: no font file to ship
-DECIDE_MARGIN = 1.0      # best letter must beat the next by 10x per occurrence
+# Lyric typeface, embedded in the output. The base-14 Courier-Bold ("cobo")
+# is never embedded, so each viewer substitutes its own font for it: the same
+# PDF printed Courier on one phone reader and an unrelated monospace in
+# another app. An embedded font file reads the same everywhere. Nimbus Mono
+# PS is URW's Courier (AGPL with a font-embedding exception); Liberation Mono
+# is OFL with Courier's 0.6 em advance. PAGE_OPTIMIZER_LYRIC_FONT overrides.
+FONT_FILES = (
+    "/usr/share/fonts/urw-base35/NimbusMonoPS-Bold.otf",
+    "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Bold.otf",   # Debian
+    "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",  # Debian
+)
+FONT_NAME = "lyric"
+
+
+@lru_cache(maxsize=None)
+def font_file() -> str | None:
+    """The lyric font file, or None for the unembedded base-14 fallback."""
+    env = os.environ.get("PAGE_OPTIMIZER_LYRIC_FONT")
+    for f in ((env,) if env else ()) + FONT_FILES:
+        if f and os.path.isfile(f):
+            return f
+    return None
+
+
+def _font_args() -> dict:
+    f = font_file()
+    return {"fontname": FONT_NAME, "fontfile": f} if f else {"fontname": "cobo"}
+DECIDE_MARGIN = 1.0      # best letter must beat the next by 10x per word
 PASSES = 3
 X_LETTERS = set("acemnorsuvwxz")
 DESCENDERS = set("gjpqy")
-LYRIC_BAND = (0.3, 6.0)  # staff spaces below the bottom line
+ADVANCE = 0.6            # Courier advance width, em
+SCALE_RANGE = (0.7, 1.3) # horizontal stretch outside this means the mapping is wrong
+XH_RANGE = (0.75, 1.33)  # x-height letters, relative to the page's lyric x-height
+TALL_RANGE = (1.0, 1.9)  # capitals, ascenders, descenders, and i/j (the dot blurs onto the stem)
 
 
 @dataclass
 class Glyph:
-    ch: str
+    ch: str           # one segment of a word: letters between hyphens or apostrophes
     x: float          # left origin, output px
     baseline: float   # output px
     size: float       # font size, output px
+    sx: float = 1.0   # horizontal scale fitting the segment to the scanned letters
 
 
 @lru_cache(maxsize=None)
@@ -60,7 +93,7 @@ def _ink_box(ch: str) -> tuple[float, float, float, float]:
     fs = 200.0
     doc = pymupdf.open()
     page = doc.new_page(width=400, height=400)
-    page.insert_text((100, 250), ch, fontsize=fs, fontname=FONT)
+    page.insert_text((100, 250), ch, fontsize=fs, **_font_args())
     pix = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY)
     a = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width) < 128
     ys, xs = np.nonzero(a)
@@ -78,14 +111,17 @@ def _lyric_words(words, staff_res, shape):
     zone = symbols._chord_zone(staff_res, *shape)
     out = []
     for w in words:
-        if zone is not None and zone[w.box[1]:w.box[3], w.box[0]:w.box[2]].any():
+        # Chord symbols sit inside the zone; lyric descenders only dip into
+        # it, so test the word's center, not its box.
+        cy, cx = (w.box[1] + w.box[3]) // 2, (w.box[0] + w.box[2]) // 2
+        if zone is not None and zone[min(cy, shape[0] - 1), min(cx, shape[1] - 1)]:
             continue
         xc, yc = (w.box[0] + w.box[2]) / 2, (w.box[1] + w.box[3]) / 2
         for st in staff_res.staves:
             if not (st.x0 - st.space <= xc <= st.x1 + st.space):
                 continue
             bot = float(st.y(4, xc))
-            if bot + LYRIC_BAND[0] * st.space <= yc <= bot + LYRIC_BAND[1] * st.space:
+            if bot + lexicon.LYRIC_BAND[0] * st.space <= yc <= bot + lexicon.LYRIC_BAND[1] * st.space:
                 out.append(w)
                 break
     return out
@@ -121,17 +157,59 @@ def plan(lab: np.ndarray, clusters, words, staff_res, lex=None) -> Plan:
     # Each word: positions (key or None, ocr letter, component, x center). A
     # component covering one letter is keyed by its shape group (or itself);
     # one covering a run of touching letters gets a key per letter in the run.
-    entries = []
+    mapped = []
     for w in words:
         keep = lexicon._core(w)
         owner = _map_letters(w, keep, lab, objs, areas)
+        mapped.append((w, [i for i in keep if owner.get(i) != PHANTOM], owner))
+    pitch = _letter_pitch(mapped, objs)
+
+    entries = []
+    for w, keep, owner in mapped:
         runs = defaultdict(list)
         for i in keep:
             if owner.get(i) is not None:
                 runs[owner[i]].append(i)
+        if pitch:
+            # A blob of touching letters holds as many letters as its width
+            # fits. An unmapped letter overlapping a blob with room joins it
+            # ("mem" as one blob, OCR's last "m" box in the gap after it); one
+            # lying only over marks already full is a duplicate OCR invented
+            # ("fav'rite" read "v'ritea") and is dropped, left as scanned.
+            def fits(comp):
+                sl = objs[comp - 1]
+                return max(1, round((sl[1].stop - sl[1].start) / pitch))
+            for i in list(keep):
+                c = w.chars[i]
+                if not c.ch.isalpha() or owner.get(i) is not None:
+                    continue
+                under = [k for k in set(owner[j] for j in keep if owner.get(j) is not None)
+                         if objs[k - 1][1].start < c.box[2] and objs[k - 1][1].stop > c.box[0]]
+                room = [k for k in under if len(runs[k]) < fits(k)]
+                if len(room) == 1:
+                    owner[i] = room[0]
+                    runs[room[0]] = sorted(runs[room[0]] + [i])
+                elif under and not room:
+                    keep.remove(i)
+            # Extra claims (OCR inventing a letter over a hyphen: "Ev-'ry" read
+            # as "Ev'xry") are dropped, least confident first.
+            for comp, idx in runs.items():
+                sl = objs[comp - 1]
+                fits = max(1, round((sl[1].stop - sl[1].start) / pitch))
+                if len(idx) > fits:
+                    extra = sorted(idx, key=lambda i: w.chars[i].conf)[:len(idx) - fits]
+                    keep = [i for i in keep if i not in extra]
+                    runs[comp] = [i for i in idx if i not in extra]
         pos = []
+        # Lyrics have no capital inside a word: OCR's "dresseQ" with the Q
+        # settled as "d" is "dressed", not "dresseD". A word in capitals
+        # (fewer than two lowercase letters) keeps them.
+        lower = sum(w.chars[i].ch.islower() for i in keep) >= 2
+        first = next((i for i in keep if w.chars[i].ch.isalpha()), None)
         for i in keep:
             c = w.chars[i]
+            if lower and i != first and c.ch.isupper():
+                c = lexicon.Char(c.ch.lower(), c.box, c.conf)
             comp = owner.get(i)
             if comp is None:
                 key, xc = None, None
@@ -153,10 +231,12 @@ def plan(lab: np.ndarray, clusters, words, staff_res, lex=None) -> Plan:
     letter = {k: Counter(ch for *_, ch in v).most_common(1)[0][0] for k, v in occ.items()}
     margin: dict[tuple, float] = {}
 
-    def text(wi, j=None, alt=None):
+    def text(wi, key_alt=None, alt=None):
+        """Word wi as currently decided; with key_alt, every position of that
+        group reads `alt` (a word can hold one group twice: "here")."""
         out = []
-        for jj, (key, ch, comp, _) in enumerate(entries[wi][1]):
-            if jj == j:
+        for key, ch, comp, _ in entries[wi][1]:
+            if key is not None and key == key_alt:
                 out.append(alt)
             elif key in letter:
                 out.append(letter[key])
@@ -170,19 +250,30 @@ def plan(lab: np.ndarray, clusters, words, staff_res, lex=None) -> Plan:
             cands = seen | {a for ch in seen for a in lexicon.CONFUSABLE.get(ch, "")}
             scores = {}
             for cand in cands:
-                scores[cand] = sum(lex.freq(text(wi, j, cand)) -
-                                   (lexicon.FIX_PENALTY if cand != ch else 0.0)
-                                   for wi, j, ch in occ[key])
+                # each word once, at its frequency with every occurrence of
+                # the group set to cand; each occurrence OCR read otherwise
+                # costs FIX_PENALTY
+                wis = {wi for wi, _, _ in occ[key]}
+                scores[cand] = (sum(lex.freq(text(wi, key, cand)) for wi in wis)
+                                - lexicon.FIX_PENALTY * sum(cand != ch for *_, ch in occ[key]))
             ranked = sorted(scores.items(), key=lambda kv: -kv[1])
             letter[key] = ranked[0][0]
             second = ranked[1][1] if len(ranked) > 1 else ranked[0][1] - 99
-            margin[key] = (ranked[0][1] - second) / len(occ[key])
+            margin[key] = (ranked[0][1] - second) / len({wi for wi, _, _ in occ[key]})
 
     # Retype whole words only.
     chosen = []
     rejected = []
     for wi, (w, pos) in enumerate(entries):
         why = None if pos else "empty"
+        # OCR can join words from two verse lines into one ("Christ" over
+        # "Snow" read as "ChristSnow"); its letters then sit a line apart.
+        alpha = [c for c in w.chars if c.ch.isalpha()]
+        if alpha:
+            mid = [(c.box[1] + c.box[3]) / 2 for c in alpha]
+            tall = float(np.median([c.box[3] - c.box[1] for c in alpha]))
+            if max(mid) - min(mid) > tall:
+                why = "letters span two lines"
         for j, (key, ch, comp, _) in enumerate(pos):
             if not ch.isalpha():
                 continue
@@ -198,54 +289,159 @@ def plan(lab: np.ndarray, clusters, words, staff_res, lex=None) -> Plan:
         if why:
             rejected.append((w.text, why))
         else:
-            chosen.append((w, pos, final))
+            chosen.append((w, pos, final, _split(lex, final)))
 
-    # Geometry: one x-height for the page (from single-letter marks), a
-    # baseline per word.
-    def box(comp):
+    # Geometry: one x-height for the page, from x-height letters that are
+    # single marks; a baseline per word; one stretched string per segment.
+    def ext(comp):
         sl = objs[comp - 1]
-        return sl[0].start, sl[0].stop
-    xh = [box(comp)[1] - box(comp)[0] for _, pos, final in chosen
+        return sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
+    xh = [ext(comp)[1] - ext(comp)[0] for _, pos, final, _ in chosen
           for (key, ch, comp, _), f in zip(pos, final)
           if comp is not None and key[0] != "r" and f in X_LETTERS]
     glyphs: list[Glyph] = []
     erase: set[int] = set()
     nchanged = 0
+    nretyped = 0
     if chosen and xh:
-        size = float(np.median(xh)) / _ink_box("x")[2]
-        for w, pos, final in chosen:
-            bottoms = [box(comp)[1] for (key, ch, comp, _), f in zip(pos, final)
-                       if comp is not None and key[0] != "r" and f not in DESCENDERS]
-            if not bottoms:
+        xheight = float(np.median(xh))
+        size = xheight / _ink_box("x")[2]
+        for w, pos, final, brk in chosen:
+            why = _size_check(pos, final, ext, xheight)
+            # baseline: bottoms of marks with no descender (a run counts if
+            # none of its letters has one)
+            desc = {comp for (key, ch, comp, _), f in zip(pos, final) if f in DESCENDERS}
+            bottoms = [ext(comp)[1] for (key, ch, comp, _), f in zip(pos, final)
+                       if comp is not None and comp not in desc]
+            if why is None and not bottoms:
+                why = "no baseline"
+            segs = [] if why else _segments(w, pos, final, ext, xheight, brk)
+            out = []
+            for seg in segs:
+                txt = "".join(o for o, _ in seg)
+                comps = [c for _, c in seg]
+                left = min(ext(c)[2] for c in comps)
+                right = max(ext(c)[3] for c in comps)
+                ink_l = _ink_box(txt[0])[0] * size
+                ink_r = (ADVANCE * (len(txt) - 1) + _ink_box(txt[-1])[1]) * size
+                sx = (right - left) / max(1e-6, ink_r - ink_l)
+                if not SCALE_RANGE[0] <= sx <= SCALE_RANGE[1]:
+                    why = f"segment '{txt}' would need {sx:.2f}x stretch"
+                    break
+                out.append(Glyph(txt, left - ink_l * sx, float(np.median(bottoms)), size, sx))
+            if why:
+                rejected.append((w.text, why))
                 continue
-            base = float(np.median(bottoms))
-            for (key, ch, comp, xc), f in zip(pos, final):
-                if comp is None:
-                    continue
-                out = f.upper() if ch.isupper() else f
-                nchanged += out != ch
-                ex0, ex1, _, _ = _ink_box(out)
-                glyphs.append(Glyph(out, xc - size * (ex0 + ex1) / 2, base, size))
-                erase.add(comp)
-    return Plan(glyphs, erase, len(entries), len({id(w) for w, *_ in chosen}), nchanged,
-                rejected)
+            glyphs += out
+            nretyped += 1
+            for (key, ch, comp, _), f in zip(pos, final):
+                if comp is not None:
+                    erase.add(comp)
+                    nchanged += _cased(f, ch, comp, ext, xheight) != ch
+    return Plan(glyphs, erase, len(entries), nretyped, nchanged, rejected)
+
+
+def _cased(f, ch, comp, ext, xheight) -> str:
+    """The letter as printed: OCR's case, except that a letter OCR read as a
+    capital becomes lowercase when its mark is only x-height tall, since every
+    capital is taller ("that We", "Man-y" in the scan are "that we",
+    "man-y"). Height never makes a capital: a tall "x" is a misread ("flakes"
+    read as "flaxes"), and the size check must reject it."""
+    if ch.isupper() and comp is not None:
+        y0, y1, _, _ = ext(comp)
+        if (y1 - y0) / xheight < 1.15:
+            return f
+    return f.upper() if ch.isupper() else f
+
+
+def _size_check(pos, final, ext, xheight) -> str | None:
+    """Every mark must be the height its letter has at lyric size."""
+    for (key, ch, comp, _), f in zip(pos, final):
+        if comp is None:
+            continue
+        y0, y1, _, _ = ext(comp)
+        r = (y1 - y0) / xheight
+        if key[0] == "r":
+            lo, hi = XH_RANGE[0], TALL_RANGE[1]
+        elif f in X_LETTERS and _cased(f, ch, comp, ext, xheight).islower():
+            lo, hi = XH_RANGE
+        else:
+            lo, hi = TALL_RANGE
+        if not lo <= r <= hi:
+            return f"'{ch}' is {r:.2f} x-heights tall, not lyric size"
+    return None
+
+
+def _segments(w, pos, final, ext, xheight, brk=0):
+    """Split a word into runs of retyped letters: a letter with no mark (an
+    apostrophe), a gap wider than half an x-height (a hyphen), or the break
+    between two words OCR ran together (position `brk`) ends a run. Letters
+    sharing one mark stay in one run. Returns [[(letter, comp), ...]]."""
+    segs, cur, last = [], [], None
+    for j, ((key, ch, comp, _), f) in enumerate(zip(pos, final)):
+        if brk and j == brk and cur and comp != last:
+            segs.append(cur)
+            cur, last = [], None
+        out = _cased(f, ch, comp, ext, xheight)
+        if comp is None:
+            if cur:
+                segs.append(cur)
+            cur, last = [], None
+            continue
+        if cur and comp != last and ext(comp)[2] - ext(last)[3] > 0.5 * xheight:
+            segs.append(cur)
+            cur = []
+        cur.append((out, comp))
+        last = comp
+    if cur:
+        segs.append(cur)
+    return segs
 
 
 SHORT_ZIPF = 4.0         # a word of 3 letters or fewer must be this common ("ey" is not)
-PIECE_ZIPF = 3.5         # each piece of a run-together pair must be this common
+PIECE_ZIPF = 3.0         # each piece of a run-together pair must be this common ("es" is 2.5)
 
 
 def _is_word(lex, s: str, floor: float = lexicon.MIN_ZIPF) -> bool:
     return lex.freq(s) >= (max(floor, SHORT_ZIPF) if len(s) <= 3 else floor)
 
 
-def _is_words(lex, s: str) -> bool:
-    """`s` is a word, or OCR ran two common words together ("santa'son" is
-    "santa's on", "lotsof" is "lots of")."""
+def _split(lex, s: str) -> int | None:
+    """0 if `s` is a word; k if OCR ran two common words together at k
+    ("santa'son" is "santa's on", "lotsof" is "lots of"); None otherwise.
+    The most frequent split wins."""
     if _is_word(lex, s):
-        return True
-    return any(_is_word(lex, s[:k], PIECE_ZIPF) and _is_word(lex, s[k:], PIECE_ZIPF)
-               for k in range(2, len(s) - 1))
+        return 0
+    ks = [k for k in range(2, len(s) - 1)
+          if _is_word(lex, s[:k], PIECE_ZIPF) and _is_word(lex, s[k:], PIECE_ZIPF)]
+    return max(ks, key=lambda k: min(lex.freq(s[:k]), lex.freq(s[k:]))) if ks else None
+
+
+def _is_words(lex, s: str) -> bool:
+    return _split(lex, s) is not None
+
+
+PHANTOM = -1
+
+
+def _letter_pitch(mapped, objs) -> float | None:
+    """Typewriter letter pitch: median distance between the centers of
+    neighboring letters that are single marks."""
+    gaps = []
+    for w, keep, owner in mapped:
+        prev = None
+        for i in keep:
+            comp = owner.get(i)
+            if comp is None or comp == PHANTOM or sum(owner.get(j) == comp for j in keep) != 1:
+                prev = None
+                continue
+            sl = objs[comp - 1]
+            xc = (sl[1].start + sl[1].stop) / 2
+            if prev is not None:
+                gaps.append(xc - prev)
+            prev = xc
+    gaps = [g for g in gaps if g > 0]
+    return float(np.median(gaps)) if len(gaps) >= 10 else None
 
 
 def _map_letters(w, keep, lab, objs, areas) -> dict[int, int | None]:
@@ -255,7 +451,9 @@ def _map_letters(w, keep, lab, objs, areas) -> dict[int, int | None]:
     specks under 30% of the median component area (dots of i and j). A letter
     belongs to the one component whose horizontal extent covers the center of
     its OCR box; none or several leaves it unmapped. One component may cover
-    several letters (touching letters)."""
+    several letters (touching letters). A "letter" whose box holds only
+    marks under half the word's letter height is PHANTOM: a hyphen OCR took
+    for a letter ("Ev-'ry" read as "Ev'xry")."""
     H, W = lab.shape
     x0, y0, x1, y1 = w.box
     h = y1 - y0
@@ -264,7 +462,12 @@ def _map_letters(w, keep, lab, objs, areas) -> dict[int, int | None]:
     if not ids:
         return {}
     med = float(np.median([areas[k] for k in ids]))
-    ids = [k for k in ids if areas[k] >= 0.3 * med]
+    # Letter-sized and within the word's line: a beamed note group above
+    # brushing the word's box must not be taken for a letter.
+    allids = ids
+    ids = [k for k in ids if 0.3 * med <= areas[k] <= 8 * med   # 8x: runs of touching letters
+           and objs[k - 1][0].start >= y0 - 0.35 * h and objs[k - 1][0].stop <= y1 + 0.35 * h]
+    tall = float(np.median([objs[k - 1][0].stop - objs[k - 1][0].start for k in ids])) if ids else h
     out = {}
     for i in keep:
         c = w.chars[i]
@@ -274,7 +477,24 @@ def _map_letters(w, keep, lab, objs, areas) -> dict[int, int | None]:
         hits = [k for k in ids
                 if objs[k - 1][1].start <= cx < objs[k - 1][1].stop
                 and objs[k - 1][0].start < c.box[3] and objs[k - 1][0].stop > c.box[1]]
-        out[i] = hits[0] if len(hits) == 1 else None
+        if not hits:
+            # OCR's box can swallow a hyphen or a gap ("Chest-" read with the
+            # "t" box spanning t and hyphen), leaving its center on blank
+            # paper. Fall back to the one letter-tall mark lying mostly
+            # inside the box.
+            hits = [k for k in ids
+                    if objs[k - 1][0].stop - objs[k - 1][0].start >= 0.5 * tall
+                    and (min(objs[k - 1][1].stop, c.box[2]) - max(objs[k - 1][1].start, c.box[0]))
+                    >= 0.5 * (objs[k - 1][1].stop - objs[k - 1][1].start)]
+        if len(hits) == 1:
+            out[i] = hits[0]
+        elif all(objs[k - 1][0].stop - objs[k - 1][0].start < 0.5 * tall
+                 for k in allids
+                 if objs[k - 1][1].start < c.box[2] and objs[k - 1][1].stop > c.box[0]):
+            # only short marks (or none) under it: a hyphen OCR took for a letter
+            out[i] = PHANTOM
+        else:
+            out[i] = None
     return out
 
 
@@ -307,6 +527,8 @@ def draw_on_page(page, rect, size, glyphs: list[Glyph]) -> None:
     """Write the glyphs as text on the page, mapped from bitmap pixels."""
     sx = rect.width / size[0]
     sy = rect.height / size[1]
+    import pymupdf
     for g in glyphs:
-        page.insert_text((rect.x0 + g.x * sx, rect.y0 + g.baseline * sy), g.ch,
-                         fontsize=g.size * sy, fontname=FONT, color=(0, 0, 0))
+        p = pymupdf.Point(rect.x0 + g.x * sx, rect.y0 + g.baseline * sy)
+        page.insert_text(p, g.ch, fontsize=g.size * sy, **_font_args(), color=(0, 0, 0),
+                         morph=(p, pymupdf.Matrix(g.sx * sx / sy, 1)))

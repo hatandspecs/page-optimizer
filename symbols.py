@@ -294,7 +294,7 @@ def consolidate(ink: np.ndarray, up: np.ndarray, dpi: int, staff_res, enhance,
     guard = None
     if getattr(enhance, "lexicon", False):
         import lexicon
-        words = lexicon.ocr_words(ink, dpi)
+        words = lexicon.ocr_words(ink, dpi, staff_res)
         guard = lambda lab_, ids: lexicon.label_marks(lab_, ids, words, staff_res=staff_res)
     clusters, ncand, excluded, lab, zone, gstats = find_clusters(
         ink, up, dpi, staff_res, enhance.symbols_chords, guard)

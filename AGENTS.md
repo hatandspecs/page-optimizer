@@ -3,8 +3,11 @@
 `page_optimizer.py` crops, scales and resamples selected PDF pages to fill a
 target sheet (letter, A4, half-letter, A5, custom) inside printer-safe
 margins, and writes a new PDF. Music-aware modules beside it: `staff.py`
-(staff/barline redraw, default on), `symbols.py` (repeated-symbol averaging,
-`--symbols`), `vectorize.py` (potrace outlines, `--vectorize`). Tests in
+(staff/barline redraw), `symbols.py` (repeated-symbol averaging),
+`lexicon.py` (OCR and word-frequency guard), `retype.py` (lyrics in clean
+type), `vectorize.py` (potrace outlines). Processing is chosen with
+`--preset lead-sheet|lyrics|lyrics-retype` (default `lead-sheet`) or a custom
+`--steps` list; `--vectorize` is on by default (`--no-vectorize`). Tests in
 `test_page_optimizer.py`. Intended use: the user's own purchased or scanned
 Real Books and similar lead sheets.
 
@@ -24,12 +27,14 @@ Real Books and similar lead sheets.
 `python -m unittest -v test_page_optimizer` — stdlib unittest, no pytest in
 the env on purpose.
 
-**`--lexicon` and `--stages` need Tesseract**, installed by
-`./install_deps.sh` (`dnf`, needs sudo, so it is the user's to run), and
-`wordfreq` (pip, in environment.yaml; data CC-BY-SA 4.0, used locally). As of
-2026-12-05 the system Tesseract is not installed. Development used a scratch
-conda prefix with conda-forge `tesseract` 5.5.5, through
-`PAGE_OPTIMIZER_TESSERACT=/path/to/tesseract`. SCOWL was tried first and
+**The `lexicon` step (presets `lyrics` and `lyrics-retype`) needs
+Tesseract**, installed by `./install_deps.sh` (`dnf`, needs sudo, so it is
+the user's to run), and `wordfreq` (pip, in environment.yaml; data CC-BY-SA
+4.0, used locally). On 2026-12-05 only `tesseract-langpack-eng` and
+`tesseract-libs` were installed, without the `tesseract` program package;
+the language pack does not pull the program in, which is why the script
+names both. Development used a scratch conda prefix with conda-forge
+`tesseract` 5.5.5, through `PAGE_OPTIMIZER_TESSERACT=/path/to/tesseract`. SCOWL was tried first and
 replaced by wordfreq: frequencies settle the readings that a yes/no word
 list cannot ("whore" against "where").
 
@@ -114,6 +119,57 @@ Music modules (all found on 2026-12-05):
 - **Review guard decisions with context crops, not tallies.** `Cluster.loose`,
   `.pulled` and `.vetoed` record every decision. Crop each mark with five
   letter widths of page around it to read the word.
+- **Retype decides letters per shape group** (`retype.py`), scored by
+  wordfreq over all of the group's words. Single OCR reads are not good
+  enough (e/o). Its safety checks each caught a real failure on p46-47:
+  - the size check caught a "k" read as "x";
+  - the stretch check caught bad mappings;
+  - letter mapping is restricted to the word's line height, after an OCR box
+    brushing a beamed note group got the whole group erased, along with
+    chord fragments.
+  The chord zone is tested at the word's center, because lyric descenders
+  dip into it. Height may only lower OCR's case, never raise it. Letting
+  height raise it turned a misread "x" into "X" and let "flaxes" through.
+- **Lyric contractions score as their full word** (`Lexicon.freq`,
+  `_expansions`). "Phantom" letters are judged by mark *height*, not area. An
+  area cap once made a three-letter blob ("bod") look inkless, and real
+  letters were dropped. Blob capacity comes from `_letter_pitch`.
+- **Lyric bands are read twice** (`lexicon.ocr_words`). A whole-page
+  `--psm 11` read made every lyric miss on p46-47: "ChristSnow" across two
+  verse lines, "ways,rymasyou", "Eski" + "OS". Each band under a staff
+  (`lyric_bands`) is then read again with `--psm 6` and replaces the page
+  words there. `--psm 7` returns nothing on a two-verse band. This took
+  retype from 93/113 to 99/119 (p46) and 57/71 to 65/73 (p47).
+- **`lyric_words.txt` fixes vocabulary, not e/o.** Through `--user-words`
+  it turned "Sleigh-boellis" into "Sleigh-bells", but "where" in the list
+  still read "whore", because Tesseract's own dictionary has "whore". The
+  group vote fixes e/o. The list also floors wordfreq at Zipf 4.
+- **Tesseract user words are case-sensitive.** The lowercase list had no
+  effect at all: a with/without comparison of every word on p46-47 matched
+  exactly. `tesseract_user_words` writes a temporary copy with each entry
+  capitalized too, and p47 then gained "Yule-tide", "Sleigh-bells" and
+  "Snow-flakes". Compare with and without, word for word, after any change
+  to how the list reaches Tesseract.
+- **`check_lyric_words.py` must stay clean** (a unit test runs it). It
+  flags flips: entries the Zipf-4 floor lets beat a common word one
+  confusable letter away ("nigh" against "high"). Fourteen were removed from
+  the first draft of 1,400.
+- **Retyped lyrics embed Nimbus Mono PS Bold** (`retype.font_file`). The
+  base-14 Courier ("cobo") is never embedded, and viewers substitute for
+  it: the Claude app drew an unrelated monospace where the phone's reader
+  drew Courier. Only the "stage i of n" labels still use base-14 Helvetica.
+  `PAGE_OPTIMIZER_LYRIC_FONT` overrides the font.
+- **A capital inside a lowercase word is lowercased before decoding**
+  ("dresseQ" settled to "dresseD" otherwise). A word whose letters sit
+  more than a letter height apart is rejected as spanning two lines.
+- **Check retype results by eye, not by the summary.** Every one of these
+  failures passed the counts: wrong case, collapsed spaces, an erased beam
+  group. Render the lyric lines at about 250 dpi and read them.
+- **The symbol chord zone also excludes lyric letters with descenders**
+  (any-overlap test in `symbols.find_clusters`). Those marks are never
+  averaged and reach retype as singletons. Not yet changed.
+- **Running the full test suite and a pipeline run back to back on this 7 GB
+  machine got killed (exit 137).** Run them separately.
 - **Punctuation is excluded from averaging** (height < 0.035 in): periods,
   commas and apostrophes mixed in clusters.
 - **The chord zone must reach 5.5 staff spaces above the top line** and use
@@ -129,11 +185,12 @@ Music modules (all found on 2026-12-05):
 
 ## Where it stands (2026-12-05)
 
-Working and validated on the sample at letter, A4, half-letter and A5; 32
-tests pass. `--stages` writes the cumulative stage sheets per page (8 stages,
-including the word-frequency guard) for print comparison. `install_deps.sh` has not
-been run here; it needs sudo. Staff redraw is the default; `--symbols` and `--vectorize` are
-opt-in. All options on: ~35 s per letter page with potracer. Not yet tried on: color or photo scans from a real book, JBIG2 or
+Working and validated on the sample at letter, A4, half-letter and A5; 48
+tests pass. `--stages` writes one sheet per cumulative step of the selected
+preset or `--steps`; `--preset lyrics-retype --stages` gives the full ladder
+of 9 for print comparison. `install_deps.sh` has not been run successfully
+here; it needs sudo in a terminal. Default is `--preset lead-sheet` with
+vectorizing; the user chose that default. All options on: ~35 s per letter page with potracer. Not yet tried on: color or photo scans from a real book, JBIG2 or
 CCITT-encoded scans (handled through `pymupdf.Pixmap`, untested on real
 files), pages with visible text over a scan, or very large page ranges
 (about 3-6 s per page at 600 dpi, ~700 MB peak for letter).

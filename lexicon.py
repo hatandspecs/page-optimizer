@@ -1,4 +1,4 @@
-"""Word-frequency guard for repeated-symbol averaging (--lexicon).
+"""Word-frequency guard for repeated-symbol averaging (step "lexicon").
 
 Symbol averaging groups marks by shape. This module reads the page with OCR
 (Tesseract) and weighs each word reading against English word frequencies
@@ -34,10 +34,12 @@ or set PAGE_OPTIMIZER_TESSERACT to the binary) and the wordfreq package
 """
 from __future__ import annotations
 
+import atexit
 import io
 import os
 import shutil
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -63,6 +65,33 @@ CHAR_CONF = 85.0        # Tesseract confidence, 0-100, needed to confirm
 WORD_CONF = 80.0
 NS = "{http://www.w3.org/1999/xhtml}"
 HYPHENS = "-\u2010\u2011\u2012\u2013\u2014"
+LYRIC_BAND = (0.3, 6.0)  # staff spaces below a staff's bottom line holding its lyrics
+BAND_PAD = 40            # px of paper added around a band before reading it
+
+# Lyric vocabulary missing from general word lists: one word per line, "#"
+# comments. Given to Tesseract (--user-words) and counted as a word at
+# LYRIC_ZIPF by the frequency checks.
+USER_WORDS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lyric_words.txt")
+LYRIC_ZIPF = 4.0
+
+
+ELISION_PENALTY = 0.5
+ELIDED = ("e", "o", "i", "a", "u", "er", "en")   # what an apostrophe inside a lyric word stands for
+
+
+def _expansions(word: str) -> list[str]:
+    """Full forms an elided lyric word may stand for: the apostrophe inside
+    replaced by each of ELIDED ("ev'ry" -> "every", "fav'rite" -> "favorite",
+    "pow'r" -> "power", "heav'n" -> "heaven"), or a final "in'" given its "g"
+    back ("comin'" -> "coming")."""
+    out = []
+    if word.endswith("in'"):
+        out.append(word[:-1] + "g")
+    i = word.find("'", 1)
+    while 0 < i < len(word) - 1:
+        out += [word[:i] + e + word[i + 1:] for e in ELIDED]
+        i = word.find("'", i + 1)
+    return out
 
 
 class MissingDependency(RuntimeError):
@@ -75,7 +104,26 @@ class MissingDependency(RuntimeError):
 
 @dataclass
 class Lexicon:
-    freq: Callable[[str], float]     # word -> Zipf frequency (0 if unknown)
+    zipf: Callable[[str], float]     # word -> Zipf frequency (0 if unknown)
+
+    def freq(self, word: str) -> float:
+        """Zipf frequency, counting lyric elisions as their full word.
+
+        Lyrics drop letters behind an apostrophe: "ev'rybody", "fav'rite",
+        "mem'ries", "list'ning", "comin'". wordfreq knows the common poetic
+        forms ("o'er", "'tis", "ne'er") but not most of these. A word with an
+        apostrophe also scores as its best expansion, minus ELISION_PENALTY so
+        a reading without one wins a tie. Words without an apostrophe are
+        unaffected.
+        """
+        word = word.lower()
+        z = self.zipf(word)
+        if "'" not in word:
+            return z
+        best = z
+        for exp in _expansions(word):
+            best = max(best, self.zipf(exp) - ELISION_PENALTY)
+        return best
 
     def readings(self, word: str) -> dict[str, float]:
         """Every listed reading within MAX_FIXES substitutions, with its score."""
@@ -120,7 +168,25 @@ def load_lexicon() -> Lexicon:
     except ImportError as e:
         raise MissingDependency("the wordfreq package is missing; "
                                 "conda env update -f environment.yaml") from e
-    return Lexicon(lru_cache(maxsize=None)(lambda w: zipf_frequency(w, "en")))
+    extra = lyric_vocabulary()
+    return Lexicon(lru_cache(maxsize=None)(
+        lambda w: max(zipf_frequency(w, "en"), LYRIC_ZIPF if w in extra else 0.0)))
+
+
+def lyric_vocabulary(path: str = USER_WORDS, joined: bool = True) -> frozenset[str]:
+    """Lowercased words of the lyric word list; with `joined`, also each with
+    hyphens and spaces removed, so "sleigh-bells" matches the joined
+    "sleighbells"."""
+    if not os.path.isfile(path):
+        return frozenset()
+    out = set()
+    for line in open(path, encoding="utf-8"):
+        w = line.split("#", 1)[0].strip().lower().replace("\u2019", "'")
+        if w:
+            out.add(w)
+            if joined:
+                out.add(w.replace("-", "").replace(" ", ""))
+    return frozenset(out)
 
 
 # --------------------------------------------------------------------------
@@ -160,15 +226,25 @@ def _title(el, key):
     return None
 
 
-def ocr_words(ink: np.ndarray, ppi: float) -> list[Word]:
-    """OCR a 1-bit page (True = ink); words with per-character boxes."""
+def _hocr(img: Image.Image, ppi: float, psm: str, offset=(0, 0)) -> list[Word]:
+    """Run Tesseract on `img` (mode "1" or "L"), words with per-character
+    boxes shifted by `offset` into page coordinates."""
     buf = io.BytesIO()
-    Image.fromarray(~ink).convert("1").save(buf, "PNG", dpi=(round(ppi), round(ppi)))
-    cmd = [tesseract_exe(), "stdin", "stdout", "-l", "eng", "--psm", "11",
-           "--dpi", str(round(ppi)), "-c", "hocr_char_boxes=1", "hocr"]
+    img.save(buf, "PNG", dpi=(round(ppi), round(ppi)))
+    cmd = [tesseract_exe(), "stdin", "stdout", "-l", "eng", "--psm", psm,
+           "--dpi", str(round(ppi)), "-c", "hocr_char_boxes=1"]
+    uw = tesseract_user_words()
+    if uw:
+        cmd += ["--user-words", uw]
+    cmd.append("hocr")
     res = subprocess.run(cmd, input=buf.getvalue(), capture_output=True)
     if res.returncode != 0:
         raise RuntimeError("tesseract failed: " + res.stderr.decode(errors="replace")[-400:])
+    ox, oy = offset
+
+    def box(b):
+        x0, y0, x1, y1 = (int(v) for v in b[:4])
+        return (x0 + ox, y0 + oy, x1 + ox, y1 + oy)
     words = []
     for w in ET.fromstring(res.stdout).iter(f"{NS}span"):
         if w.get("class") != "ocrx_word":
@@ -178,10 +254,79 @@ def ocr_words(ink: np.ndarray, ppi: float) -> list[Word]:
         for c in w.iter(f"{NS}span"):
             b, cf = _title(c, "x_bboxes"), _title(c, "x_conf")
             if c.get("class") == "ocrx_cinfo" and (c.text or "").strip() and b:
-                chars.append(Char(c.text.strip(), tuple(int(v) for v in b[:4]),
-                                  float(cf[0]) if cf else 0.0))
+                chars.append(Char(c.text.strip(), box(b), float(cf[0]) if cf else 0.0))
         if chars and wb:
-            words.append(Word(chars, float(wc[0]) if wc else 0.0, tuple(int(v) for v in wb)))
+            words.append(Word(chars, float(wc[0]) if wc else 0.0, box(wb)))
+    return words
+
+
+@lru_cache(maxsize=None)
+def _user_words_file(path: str, mtime: float) -> str | None:
+    words = lyric_vocabulary(path, joined=False)
+    if not words:
+        return None
+    lines = sorted(words | {w[:1].upper() + w[1:] for w in words if w[:1].isalpha()})
+    fd, out = tempfile.mkstemp(prefix="page_optimizer_", suffix=".user-words")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    atexit.register(lambda: os.path.exists(out) and os.remove(out))
+    return out
+
+
+def tesseract_user_words(path: str | None = None) -> str | None:
+    """The lyric word list as Tesseract needs it, or None if there is none.
+
+    Tesseract matches user words case-sensitively, and a lyric line starts
+    with a capital ("Sleigh-bells"): the lowercase list alone changed nothing.
+    So each entry goes in lowercase and capitalized, to a temporary file."""
+    path = path or USER_WORDS
+    if not os.path.isfile(path):
+        return None
+    return _user_words_file(path, os.path.getmtime(path))
+
+
+def lyric_bands(staff_res, shape) -> list[tuple[int, int, int, int]]:
+    """Page rectangles (x0, y0, x1, y1) holding the lyric lines under each
+    staff: LYRIC_BAND staff spaces below the bottom line, staff width plus
+    one space each side."""
+    H, W = shape
+    out = []
+    for st in (staff_res.staves if staff_res else []):
+        xs = np.linspace(st.x0, st.x1, 9)
+        bot = float(np.max([st.y(4, x) for x in xs]))
+        out.append((max(0, int(st.x0 - st.space)), max(0, int(bot + LYRIC_BAND[0] * st.space)),
+                    min(W, int(st.x1 + st.space)), min(H, int(bot + LYRIC_BAND[1] * st.space))))
+    return out
+
+
+def ocr_words(ink: np.ndarray, ppi: float, staff_res=None) -> list[Word]:
+    """OCR a 1-bit page (True = ink); words with per-character boxes.
+
+    The whole page is read as sparse text first. With staff geometry, each
+    lyric band is then read again on its own as a block of text lines, and
+    its words replace the page pass's words there. On the whole page, OCR
+    has to guess which marks form a line among notes, stems and chord
+    symbols, and it joins words across verse lines ("Christ" over "Snow"
+    read as "ChristSnow"), runs words together ("ways,rymasyou") and drops
+    letters ("Es-ki-mos" read as "Eski" "OS"). Read as a block, the same
+    lines come out right.
+    """
+    page = _hocr(Image.fromarray(~ink).convert("1"), ppi, "11")
+    bands = lyric_bands(staff_res, ink.shape)
+    if not bands:
+        return page
+
+    def inside(w, b):
+        cx, cy = (w.box[0] + w.box[2]) / 2, (w.box[1] + w.box[3]) / 2
+        return b[0] <= cx < b[2] and b[1] <= cy < b[3]
+    words = [w for w in page if not any(inside(w, b) for b in bands)]
+    for b in bands:
+        crop = Image.fromarray(~ink[b[1]:b[3], b[0]:b[2]]).convert("L")
+        # margin of paper so letters at the crop edge are read as letters
+        pad = Image.new("L", (crop.width + 2 * BAND_PAD, crop.height + 2 * BAND_PAD), 255)
+        pad.paste(crop, (BAND_PAD, BAND_PAD))
+        words += [w for w in _hocr(pad, ppi, "6", (b[0] - BAND_PAD, b[1] - BAND_PAD))
+                  if inside(w, b)]
     return words
 
 

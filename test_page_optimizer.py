@@ -4,6 +4,7 @@ Synthetic PDFs exercise each acquisition path (scan image, vector, rotated
 vector, mixed render) and check, by rendering the output independently, that
 the content lands where the layout says and fills the sheet.
 """
+import contextlib
 import io
 import os
 import tempfile
@@ -28,6 +29,84 @@ def ink_bbox_in(pdf_path: str, pno: int = 0, dpi: int = 72):
 
 def run(src: str, out: str, *extra: str) -> None:
     po.main([src, "-o", out, *extra])
+
+
+class Steps(unittest.TestCase):
+    def test_presets_nest(self):
+        lead, lyr, rt = (po.resolve_steps(p, None) for p in ("lead-sheet", "lyrics", "lyrics-retype"))
+        self.assertEqual(po.resolve_steps(None, None), lead)
+        self.assertNotIn("lexicon", lead)
+        self.assertEqual(lyr, lead + ["lexicon"])
+        self.assertEqual(rt, lyr + ["retype"])
+
+    def test_custom_steps_ordered_and_checked(self):
+        self.assertEqual(po.resolve_steps(None, "staff, bw"), ["bw", "staff"])
+        for bad in ("retype,lexicon,bw", "staff", "bw,bw", "nope"):
+            with self.assertRaises(ValueError, msg=bad):
+                po.resolve_steps(None, bad)
+
+    def test_parser_defaults_and_exclusion(self):
+        a = po.build_parser().parse_args(["x.pdf", "-p", "1"])
+        self.assertEqual((a.preset, a.steps, a.vectorize), ("lead-sheet", None, True))
+        a = po.build_parser().parse_args(["x.pdf", "-p", "1", "--no-vectorize"])
+        self.assertFalse(a.vectorize)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            po.build_parser().parse_args(["x.pdf", "-p", "1", "--preset", "lyrics",
+                                          "--steps", "bw"])
+
+    def test_step_config(self):
+        args = po.build_parser().parse_args(["x.pdf", "-p", "1"])
+        c = po.step_config(["cleanup"], False, args)
+        self.assertEqual((c["mode"], c["stroke_boost"]), ("gray", 0.0))
+        self.assertTrue(c["enhance"]["flatten"])
+        c = po.step_config(po.PRESETS["lyrics-retype"], True, args)
+        self.assertEqual(c["mode"], "auto")
+        e = c["enhance"]
+        self.assertTrue(all(e[k] for k in ("staff", "symbols", "lexicon", "retype", "vectorize")))
+        self.assertFalse(e["symbols_chords"])
+
+    def test_stage_list(self):
+        st = po.stage_list(["cleanup", "bw"], True)
+        self.assertEqual([s[1] for s in st], [None, [], ["cleanup"], ["cleanup", "bw"],
+                                              ["cleanup", "bw"]])
+        self.assertEqual([s[2] for s in st], [False] * 4 + [True])
+
+
+class LyricWords(unittest.TestCase):
+    def test_vocabulary_file(self):
+        import lexicon
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "w.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# comment\nSleigh-bells  # trailing\nev\u2019ry\n\n")
+            v = lexicon.lyric_vocabulary(path)
+        self.assertEqual(v, {"sleigh-bells", "sleighbells", "ev'ry"})
+
+    def test_tesseract_copy_has_both_cases(self):
+        import lexicon
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "w.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# comment\nsleigh-bells\n'twas\n")
+            with open(lexicon.tesseract_user_words(path), encoding="utf-8") as f:
+                got = set(f.read().split())
+        self.assertEqual(got, {"sleigh-bells", "Sleigh-bells", "'twas"})
+
+    def test_shipped_list_passes_audit(self):
+        try:
+            import wordfreq  # noqa: F401
+        except ImportError:
+            self.skipTest("wordfreq not installed")
+        import check_lyric_words
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(check_lyric_words.main(["check_lyric_words.py"]), 0,
+                             "duplicates or flips in lyric_words.txt; run check_lyric_words.py")
+
+    def test_shipped_list_covers_joined_compounds(self):
+        import lexicon
+        v = lexicon.lyric_vocabulary()
+        for w in ("sleighbells", "ev'rywhere", "mistletoe", "yuletide"):
+            self.assertIn(w, v)
 
 
 class ParsePages(unittest.TestCase):
@@ -195,7 +274,7 @@ class Pipeline(unittest.TestCase):
         self.assertTrue(acq.notes and "squeezed" in acq.notes[0])
 
         out = self.path("scan_out.pdf")
-        run(src, out, "-p", "1", "-s", "a5")
+        run(src, out, "-p", "1", "-s", "a5", "--no-vectorize")
         x0, y0, x1, y1 = self.check_fills(out, paper=po.PAPER_SIZES_IN["a5"])
         # native box aspect is 675/850 = 0.794; as displayed it would be 0.74
         self.assertAlmostEqual((x1 - x0) / (y1 - y0), 675 / 850, delta=0.02)
@@ -466,6 +545,15 @@ class Lexicon(unittest.TestCase):
         self.assertLess(v[2][1], self.L.LABEL_MARGIN)
         self.assertEqual(self.lex.letters("xqzt"), [None] * 4)
 
+    def test_lyric_elisions_count_as_full_words(self):
+        lex = self.L.Lexicon(lambda w: {"everybody": 4.8, "every": 5.8, "favorite": 5.0,
+                                        "coming": 5.4, "flakes": 3.0}.get(w, 0.0))
+        self.assertAlmostEqual(lex.freq("ev'rybody"), 4.8 - self.L.ELISION_PENALTY)
+        self.assertAlmostEqual(lex.freq("fav'rite"), 5.0 - self.L.ELISION_PENALTY)
+        self.assertAlmostEqual(lex.freq("comin'"), 5.4 - self.L.ELISION_PENALTY)
+        self.assertEqual(lex.freq("flaxes"), 0.0, "no apostrophe, no expansion")
+        self.assertEqual(lex.letters("ov'ry")[0][0], "e")   # o read for e, via "every"
+
     def test_hyphenated_syllables_rejoin(self):
         ws = [self.word("Chest", 0), self.word("-", 60, w=6), self.word("nuts", 80),
               self.word("be-", 200), self.word("ing", 240)]
@@ -502,6 +590,85 @@ class Lexicon(unittest.TestCase):
         guard = lambda lab, cand: self.L.GuardResult(labels=split)
         clusters2, *_ = symmod.find_clusters(ink, up, 600, None, True, guard)
         self.assertEqual(max(len(c.members) for c in clusters2), n)
+
+
+class Retype(unittest.TestCase):
+    """Group decoding and word checks, on a synthetic lyric line under a fake
+    staff, with a small frequency table standing in for wordfreq."""
+
+    ZIPF = {"the": 7.7, "tho": 4.4, "here": 6.0, "been": 6.0, "boon": 3.3,
+            "lots": 4.5, "of": 7.4, "es": 2.5, "a": 7.4}
+
+    def setUp(self):
+        import lexicon, retype, staff
+        self.L, self.R, self.S = lexicon, retype, staff
+        self.lex = lexicon.Lexicon(lambda w: self.ZIPF.get(w, 0.0))
+
+    def test_run_together_words(self):
+        self.assertEqual(self.R._split(self.lex, "lotsof"), 4)    # break kept as a space
+        self.assertEqual(self.R._split(self.lex, "here"), 0)
+        self.assertTrue(self.R._is_words(self.lex, "lotsof"))
+        self.assertFalse(self.R._is_words(self.lex, "lotses"), "rare piece 'es' accepted")
+        self.assertFalse(self.R._is_words(self.lex, "tho" + "x"))
+
+    def _page(self, readings):
+        """One mark per letter, 22 px wide at a 26 px pitch (Courier's
+        proportions), x-height 20 px; words 40 px apart.
+        Returns lab, clusters (by true letter), OCR words with `readings`."""
+        truth = ["the", "here", "been"]
+        lab = np.zeros((200, 600), int)
+        k, x = 0, 10
+        groups, words = {}, []
+        for word, read in zip(truth, readings):
+            chars = []
+            for ch, rd in zip(word, read):
+                k += 1
+                top = 100 if ch in "aceimnorsuvwxz" else 85
+                lab[top:120, x:x + 22] = k
+                groups.setdefault(ch, []).append(k)
+                chars.append(self.L.Char(rd, (x, top, x + 22, 120), 99.0))
+                x += 26
+            words.append(self.L.Word(chars, 95.0, (chars[0].box[0], 85, x, 120)))
+            x += 40
+        class M:
+            def __init__(s, k): s.label = k
+        class Cl:
+            def __init__(s, ks): s.members = [M(k) for k in ks]
+        clusters = [Cl(v) for v in groups.values()]
+        st = self.S.Staff(a=np.array([20.0, 30, 40, 50, 60]), b=np.zeros(5), x0=0.0, x1=600.0)
+        return lab, clusters, words, self.S.StaffResult([st], 2.0, 10.0, 2.0)
+
+    def test_group_decides_letter_against_ocr(self):
+        # OCR reads the e group as "o" in two of the three words.
+        lab, clusters, words, sr = self._page(["the", "horo", "boon"])
+        pl = self.R.plan(lab, clusters, words, sr, self.lex)
+        text = " ".join(g.ch for g in pl.glyphs)
+        self.assertEqual(text, "the here been")
+        self.assertEqual(pl.nretyped, 3)
+
+    def test_phantom_letter_is_dropped(self):
+        # OCR inserts an "x" over a gap with only a speck (a hyphen) in it.
+        lab, clusters, words, sr = self._page(["the", "here", "been"])
+        lab[110:113, 92:100] = 999                      # hyphen-sized speck after "the"
+        w = words[0]
+        w.chars.append(self.L.Char("x", (88, 100, 104, 120), 90.0))
+        w.box = (w.box[0], w.box[1], 104, w.box[3])
+        self.ZIPF["thex"] = 0.0
+        pl = self.R.plan(lab, clusters, words, sr, self.lex)
+        self.assertIn("the", [g.ch for g in pl.glyphs])
+        self.assertNotIn(999, pl.erase)
+
+    def test_capital_on_short_mark_prints_lowercase(self):
+        ext = lambda comp: (100, 120, 0, 20) if comp == 1 else (85, 120, 0, 20)
+        self.assertEqual(self.R._cased("m", "M", 1, ext, 20.0), "m")   # x-height mark
+        self.assertEqual(self.R._cased("m", "M", 2, ext, 20.0), "M")   # cap-height mark
+        self.assertEqual(self.R._cased("x", "x", 2, ext, 20.0), "x")   # height never raises
+
+    def test_unsettled_word_stays_scanned(self):
+        lab, clusters, words, sr = self._page(["thx", "hxrx", "bxxn"])
+        pl = self.R.plan(lab, clusters, words, sr, self.lex)
+        self.assertEqual(pl.glyphs, [])
+        self.assertEqual(pl.erase, set())
 
 
 class Vectorize(unittest.TestCase):
@@ -545,7 +712,7 @@ class EnhancedPipeline(unittest.TestCase):
             p.insert_image(pymupdf.Rect(36, 36, 576, 380), stream=buf.getvalue())
             doc.save(src)
             out = os.path.join(d, "out.pdf")
-            run(src, out, "-p", "1", "--symbols", "--vectorize")
+            run(src, out, "-p", "1", "--preset", "lead-sheet", "--vectorize")
             o = pymupdf.open(out)
             self.assertEqual(o[0].get_images(), [], "vectorized output should have no images")
             # 15 redrawn staff lines plus barlines plus traced outlines

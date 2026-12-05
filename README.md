@@ -16,18 +16,19 @@ conda activate page-optimizer
 ```
 
 The dependencies are PyMuPDF, Pillow, numpy and scipy, plus potracer (pip)
-for `--vectorize`. The script was validated on 2026-12-05 against Python
+for vector tracing. The script was validated on 2026-12-05 against Python
 3.12, PyMuPDF 2.2, Pillow 13.0, numpy 2.5, scipy 1.18 and potracer 0.0.4.
 
-`--vectorize` runs about 30x faster with the `potrace` command installed
+Vector tracing (on by default) runs about 30x faster with the `potrace` command installed
 (`sudo dnf install potrace` on Fedora; it is not on conda-forge). Without it,
 the pure-Python potracer takes 15 to 25 s per letter page on four cores.
 
-`--lexicon` and `--stages` also need Tesseract (the `wordfreq` package
-comes with the environment):
+The `lyrics` and `lyrics-retype` presets, and any `--steps` list with
+`lexicon`, also need Tesseract (the `wordfreq` package comes with the
+environment):
 
 ```bash
-./install_deps.sh              # Tesseract + English data via dnf or apt (sudo)
+./install_deps.sh              # Tesseract program + English data via dnf or apt (sudo)
 ```
 
 To use a Tesseract that is not on PATH, set
@@ -37,7 +38,44 @@ To use a Tesseract that is not on PATH, set
 
 ```bash
 python page_optimizer.py BOOK.pdf -p "1-10, 15, 17, 20-33, 35" -s letter -o out.pdf
+python page_optimizer.py BOOK.pdf -p 46-47 -s half-letter --preset lyrics-retype
+python page_optimizer.py BOOK.pdf -p 46 --steps cleanup,thin,bw,staff --no-vectorize
 ```
+
+### Choosing the processing
+
+Scanned pages go through crop, fit and upsample, then a list of steps. Pick
+the list with one preset, or give it yourself with `--steps`. Vector tracing
+is a separate switch, `--vectorize` (default) or `--no-vectorize`, and works
+with any choice.
+
+| Preset | Steps | For |
+|---|---|---|
+| `lead-sheet` (default) | `cleanup,thin,bw,staff,symbols` | Lead sheets without lyrics. Symbol averaging runs unguarded: with no lyrics there are no letters for it to confuse. |
+| `lyrics` | `lead-sheet` + `lexicon` | Lead sheets with lyrics, scanned letters kept. OCR and word frequencies stop symbol averaging from merging an "e" with an "o". |
+| `lyrics-retype` | `lyrics` + `retype` | Lead sheets with lyrics, settled lyric words set again in clean type |
+
+The steps, in the order the pipeline applies them:
+
+| Step | Does | Needs |
+|---|---|---|
+| `cleanup` | Flattens paper tone, stretches levels | |
+| `thin` | Thin-stroke restoration (`--stroke-boost`) | |
+| `bw` | 1-bit output (threshold, despeckle). Without it the output is gray. | |
+| `staff` | Redraws staff lines and barlines as vectors | `bw` |
+| `symbols` | Averages repeated symbols (noteheads, accidentals, letters) | `bw` |
+| `chords` | Extends symbol averaging into the chord-symbol zone (7 against 9 matters, so it is off in every preset) | `symbols` |
+| `lexicon` | Word-frequency guard on symbol averaging (OCR + wordfreq) | `symbols` |
+| `retype` | Retypes settled lyric words | `lexicon` |
+
+`--steps` implies nothing. A step whose prerequisite is not listed is an
+error, and steps given out of order run in pipeline order, with a note.
+The order is fixed because each step works on the previous step's output:
+staff redraw needs the 1-bit page, retyping needs the guard's letter
+decisions.
+
+Without the `bw` step, `--mode auto` gives gray output. Photos and color
+pages ignore the steps, as before.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -55,14 +93,12 @@ python page_optimizer.py BOOK.pdf -p "1-10, 15, 17, 20-33, 35" -s letter -o out.
 | `--stroke-boost` | `3.0` | Line art: restores thin strokes that blur has lightened. `0` disables it. |
 | `--white` | `0.90` | Line art: the fraction of paper brightness that becomes pure white, which removes paper tone and light smudges |
 | `--sharpen` | `1.0` | Unsharp-mask strength for the gray and color outputs |
-| `--no-staff` | staff on | Turns off staff-line and barline redrawing |
+| `--preset` | `lead-sheet` | `lead-sheet`, `lyrics` or `lyrics-retype`. See above. |
+| `--steps` | none | Custom comma-separated steps instead of a preset. See above. |
+| `--vectorize`, `--no-vectorize` | on | Traces the final 1-bit page to vector outlines |
 | `--staff-weight` | `1.0` | Thickness of redrawn staff lines, relative to the measured thickness |
-| `--symbols` | off | Averages repeated symbols (lyrics, noteheads, accidentals). Check the debug overlay before trusting it. |
-| `--symbols-chords` | off | With `--symbols`, also averages in the chord-symbol zone above each staff |
-| `--lexicon` | off | Implies `--symbols`. OCR plus English word frequencies (wordfreq) confirm letter identities: marks confirmed as different letters never merge. Needs `./install_deps.sh`. |
-| `--vectorize` | off | Traces the final 1-bit page to vector outlines |
-| `--stages` | off | Instead of the normal output, writes one PDF per page (`<output stem>_pNNNN_stages.pdf`): the original, then one sheet per cumulative step: 1 crop, fit and upsample; 2 paper cleanup; 3 thin-stroke restoration; 4 1-bit; 5 staff redraw; 6 symbols; 7 word-frequency guard; 8 vectorize. Needs `./install_deps.sh`. Each sheet is labeled at the top. A 0.22 in label strip makes the content slightly smaller than in normal output. Image-source pages only. |
-| `--debug-dir` | none | Writes overlays per page: the content box, and with `--symbols` every replaced symbol colored by group, with the chord zone shaded |
+| `--stages` | off | Instead of the normal output, writes one PDF per page (`<output stem>_pNNNN_stages.pdf`): the original, crop and fit alone, then one sheet per cumulative step of the selected preset or `--steps`, then vector tracing if on. `--preset lyrics-retype` gives the full ladder of 9. Each sheet is labeled at the top. A 0.22 in label strip makes the content slightly smaller than in normal output. Image-source pages only. |
+| `--debug-dir` | none | Writes overlays per page: the content box, and with the `symbols` step every replaced symbol colored by group, with the chord zone shaded |
 
 Each page gets a one-line report on stdout:
 
@@ -168,7 +204,7 @@ these checks stays as scanned.
 On the sample pages, every staff was found: 10 on page 46 and 8 on page 47.
 Of roughly 80 barlines, 58 were redrawn.
 
-### Repeated-symbol averaging (`symbols.py`, `--symbols`)
+### Repeated-symbol averaging (`symbols.py`, step `symbols`)
 
 Typewriter lyrics, title letters, noteheads and accidentals repeat many times
 per page, each copy sampled at a different sub-pixel offset. Copies of one
@@ -210,11 +246,60 @@ The gain is modest on a 150 dpi source. Outlines come out cleaner and some
 filled counters partly reopen, but detail the scan never captured cannot
 return.
 
-### Word-frequency guard (`lexicon.py`, `--lexicon`)
+### Word-frequency guard (`lexicon.py`, step `lexicon`)
 
-Tesseract reads the page. OCR words that overlap a staff are ignored, since
-there OCR reads noteheads and flats as letters. Lyric syllables split by
-hyphens are rejoined ("Chest - nuts" becomes "chestnuts").
+Tesseract reads the page twice:
+
+- the whole page as sparse text;
+- each lyric band again on its own, as a block of text lines. The band runs
+  from 0.3 to 6 staff spaces below each staff's bottom line. Its words
+  replace the whole-page words there.
+
+On the whole page, OCR has to guess which marks form a line among notes,
+stems and chord symbols. It joined words across verse lines ("Christ" over
+"Snow" read as "ChristSnow"), ran words together ("ways,rymasyou") and
+dropped letters ("Es-ki-mos" read as "Eski" and "OS"). Read band by band,
+all three come out right.
+
+OCR words that overlap a staff are ignored, since there OCR reads noteheads
+and flats as letters. Lyric syllables split by hyphens are rejoined
+("Chest - nuts" becomes "chestnuts").
+
+**Lyric word list.** `lyric_words.txt` holds about 1,370 entries from
+Christmas, Advent, Hanukkah and winter songs:
+
+- compounds, joined and hyphenated ("sleighbells", "snow-flakes");
+- names (reindeer, carol characters, places);
+- refrains ("fa-la-la", "pa-rum-pum-pum-pum");
+- the Twelve Days;
+- Latin, German, French, Spanish and Hawaiian carol phrases;
+- archaic hymn vocabulary;
+- lyric elisions ("ev'rywhere", "mem'ries", "singin'").
+
+Common English words need no entry, because wordfreq already rates them
+higher than the list would. Each entry is also matched without its hyphens,
+so "sleigh-bells" covers "sleighbells". The list is used twice:
+
+- passed to Tesseract (`--user-words`), through a temporary copy holding
+  each entry in lowercase and capitalized. Tesseract matches case-sensitively
+  and lyric lines start with a capital, so the lowercase list alone changed
+  nothing. On page 47 the list turns "Yulo-tide", "Sleigh-belis" and
+  "Snow-" "flakes" into "Yule-tide", "Sleigh-bells" and "Snow-flakes";
+- counted as a word at Zipf 4 or its wordfreq frequency, whichever is
+  higher.
+
+The list cannot fix an e/o confusion between two real words: "where" read
+as "whore" survives it, because "whore" is in Tesseract's own dictionary.
+The group vote below handles those.
+
+**Auditing the list.** Raising an entry's score matters only against a word
+one confusable letter away. `python check_lyric_words.py` lists every entry
+the list raises that has a common neighbor. It marks a flip wherever the
+list would change a decision: the neighbor wins without the list and loses
+with it. "nigh" against "high", "parson" against "person" and "apace"
+against "space" were flips and are not in the list. The script exits
+nonzero on any flip or duplicate, and a unit test runs it. Run it after
+adding words.
 
 Each word is weighed against English word frequencies from `wordfreq`, on
 its Zipf scale (log10 occurrences per billion words). The candidate readings
@@ -255,7 +340,88 @@ The guard changes little on this book: about 5 more marks replaced on page
 for scans where shapes alone are less reliable. Tesseract adds 5 to 10 s
 per page.
 
-### Vector tracing (`vectorize.py`, `--vectorize`)
+### Retyped lyrics (`retype.py`, step `retype`)
+
+A blurred typewriter "e" and "o" differ only by the bar of the "e", and no
+averaging brings it back. This step sets lyric words again as vector text in
+Nimbus Mono PS Bold, URW's free Courier, in place of the scanned marks. The
+font file is embedded in the output. The PDF's built-in Courier is never
+embedded, and viewers substitute their own font for it: the same file showed
+Courier in a phone's PDF reader and an unrelated monospace in another app.
+The font is looked up in the Fedora and Debian font directories (Liberation
+Mono Bold as a fallback); `PAGE_OPTIMIZER_LYRIC_FONT=/path/to/font` overrides
+it. With no font file found, the built-in Courier is used. The retyped words are real text, so they can also be
+searched and copied.
+
+The letter decision is the whole risk, so it is made per shape group, not
+per mark. Symbol averaging has already grouped the marks by shape, and on
+the sample the shape tests were right in every disputed case. Each group
+takes the one letter that makes all of its words, together, most likely
+English. A word's score is its wordfreq frequency, minus 2 for each mark
+OCR read differently. OCR read "the / here / been" as "the / horo / boon";
+the "e" group settles "e", and all three print correctly. Marks in no group
+are decided the same way from their one word.
+
+A word is retyped only if all of these hold:
+
+- it sits in the lyric band under a staff, with its center outside the
+  chord-symbol zone;
+- every letter maps to exactly one mark (touching letters may share one);
+- every letter wins by a factor of 10 per word;
+- the result is a word, or two common words OCR ran together ("lots of").
+  Words of three letters or fewer must be common ("ey" is not);
+- every mark has the height its letter has at lyric size. A tall "x" is a
+  misread "k" ("flaxes" for "flakes"), and the copyright line is too small;
+- each segment between hyphens needs a horizontal stretch of 0.7 to 1.3 to
+  span its scanned letters. Outside that, the mapping is wrong.
+
+A word whose letters sit more than a letter height apart vertically spans
+two lines (OCR joining two verse lines) and is not retyped.
+
+Anything else stays as scanned, whole. Punctuation and hyphens stay as
+scanned. A capital inside a word is printed lowercase unless the word is in capitals
+("dresseQ" with the Q settled as "d" prints "dressed"). A letter OCR reports
+as a capital is also printed lowercase when its
+mark is only x-height tall, since every capital is taller ("that We",
+"Sleigh", "Man-y" in the scan are "that we", "sleigh", "man-y"). Height never
+turns a letter into a capital. Two words OCR ran together are set as two
+strings, so the space between them survives.
+
+Lyric contractions are supported. A word with an apostrophe inside it also
+scores as its full form, with the apostrophe replaced by each of e, o, i, a,
+u, er or en, or a final "in'" given its "g" back. "ev'rybody" scores as
+"everybody", "fav'rite" as "favorite", "mem'ries" as "memories", "pow'r" as
+"power", "comin'" as "coming", minus 0.5 so a reading without an apostrophe
+wins a tie. wordfreq already knows the common poetic forms ("o'er", "'tis",
+"ne'er"). Words without an apostrophe are unaffected.
+
+Two more OCR slips are repaired before decoding, using the typewriter's
+letter pitch (the median spacing of neighboring letters):
+
+- a blob of touching letters holds as many letters as its width fits. An
+  unmapped letter overlapping a blob with room joins it ("mem" as one blob);
+  extra claims are dropped, least confident first ("Ev-'ry" read as
+  "Ev'xry");
+- an OCR letter with only hyphen-height marks under it, or lying only over
+  marks already full, is dropped as an invented letter;
+- an OCR letter box whose center falls on blank paper (the box swallowed a
+  hyphen or a gap, as the "t" of "Chest-") takes the one letter-height mark
+  lying mostly inside it.
+
+A dropped letter's mark is not erased, so it stays as scanned.
+
+On the sample, 99 of 119 lyric words were retyped on page 46 and 65 of 73
+on page 47. Every retyped word was checked against the scan, and all were
+correct. On page 46 most of the words left as scanned are the copyright
+line, which is meant to stay scanned. The lyric words left as scanned are
+OCR misreads the checks catch:
+
+- "Ev-'ry-bod-y" (an invented "x");
+- "toys and good-ies on", read run together;
+- "Al-tho'";
+- "air", "year" and "beau-ty" on page 47.
+
+### Vector tracing (`vectorize.py`, `--vectorize`, on by default)
 
 The final 1-bit page is traced to filled outlines with potrace, which gives
 smooth curves at any print resolution. The page is cut only at fully blank

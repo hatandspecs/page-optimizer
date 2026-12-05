@@ -21,9 +21,12 @@ For each selected page:
 5. Write a new PDF with one sheet per selected page.
 
 Content-aware steps for 1-bit line art (music), each in its own module:
-staff.py redraws staff lines and barlines as vectors (on by default),
-symbols.py averages repeated symbols for cleaner glyphs (--symbols), and
-vectorize.py traces the page to outlines (--vectorize).
+staff.py redraws staff lines and barlines as vectors, symbols.py averages
+repeated symbols for cleaner glyphs, lexicon.py guards that averaging with
+OCR and word frequencies, retype.py sets settled lyric words in clean type,
+and vectorize.py traces the page to outlines. Presets and the step list are
+STEP_ORDER and PRESETS below; --vectorize is a separate switch, on by
+default.
 """
 from __future__ import annotations
 
@@ -443,8 +446,8 @@ def process_raster(img: Image.Image, src_ppi: float, size: tuple[int, int], kind
             if glyphs_c:
                 import retype
                 kx, ky = size[0] / csize[0], size[1] / csize[1]
-                glyphs = [retype.Glyph(g.ch, g.x * kx, g.baseline * ky, g.size * ky)
-                          for g in glyphs_c]
+                glyphs = [retype.Glyph(g.ch, g.x * kx, g.baseline * ky, g.size * ky,
+                                       g.sx * kx / ky) for g in glyphs_c]
         else:
             ink, staff_res, st_c, glyphs = _bw_staff_symbols(clean, src_ppi, size, fx, fy,
                                                              threshold, dpi, enhance, up=up)
@@ -629,37 +632,90 @@ def place_raster(out_page, rect, size, crop, print_ppi, kind, args, enhance: Enh
     return detail
 
 
-# Successive enhancement steps for --stages. Each entry: label and the
-# settings that differ from "everything off"; each stage includes all before it.
-STAGES = [
-    ("Original PDF page, scaled to fit (no processing)", None),
-    ("Crop to content + fit + Lanczos upsample to 600 dpi (gray, no cleanup)",
-     dict(mode="gray", flatten=False, levels=False, stroke_boost=0.0)),
-    ("+ paper cleanup (flatten tone, level stretch)",
-     dict(mode="gray", flatten=True, levels=True, stroke_boost=0.0)),
-    ("+ thin-stroke restoration",
-     dict(mode="gray", flatten=True, levels=True, stroke_boost=None)),
-    ("+ 1-bit (threshold, despeckle)",
-     dict(mode="bw", flatten=True, levels=True, stroke_boost=None)),
-    ("+ staff line and barline redraw   [current default]",
-     dict(mode="bw", flatten=True, levels=True, stroke_boost=None, staff=True)),
-    ("+ repeated-symbol averaging (--symbols)",
-     dict(mode="bw", flatten=True, levels=True, stroke_boost=None, staff=True, symbols=True)),
-    ("+ word-frequency guard on symbol averaging (--lexicon: OCR + wordfreq)",
-     dict(mode="bw", flatten=True, levels=True, stroke_boost=None, staff=True, symbols=True,
-          lexicon=True)),
-    ("+ lyric words retyped in clean type where every letter is settled (--retype)",
-     dict(mode="bw", flatten=True, levels=True, stroke_boost=None, staff=True, symbols=True,
-          lexicon=True, retype=True)),
-    ("+ vector tracing (--vectorize)",
-     dict(mode="bw", flatten=True, levels=True, stroke_boost=None, staff=True, symbols=True,
-          lexicon=True, retype=True, vectorize=True)),
-]
+# Processing steps for scanned line art, in the order the pipeline applies
+# them. Crop, fit and upsample always run; each step listed adds to them.
+STEP_ORDER = ["cleanup", "thin", "bw", "staff", "symbols", "chords", "lexicon", "retype"]
+STEP_LABEL = {
+    "cleanup": "paper cleanup (flatten tone, level stretch)",
+    "thin": "thin-stroke restoration",
+    "bw": "1-bit (threshold, despeckle)",
+    "staff": "staff line and barline redraw",
+    "symbols": "repeated-symbol averaging",
+    "chords": "symbol averaging extended to chord symbols",
+    "lexicon": "word-frequency guard on symbol averaging (OCR + wordfreq)",
+    "retype": "lyric words retyped in clean type where every letter is settled",
+}
+STEP_NEEDS = {"staff": "bw", "symbols": "bw", "chords": "symbols", "lexicon": "symbols",
+              "retype": "lexicon"}
+_LEAD = ["cleanup", "thin", "bw", "staff", "symbols"]
+PRESETS = {
+    # lead sheets without lyrics: nothing letter-shaped to protect, so symbol
+    # averaging runs unguarded
+    "lead-sheet": _LEAD,
+    # lyrics, scanned letters kept: OCR and word frequencies stop symbol
+    # averaging from merging e with o or s with a
+    "lyrics": _LEAD + ["lexicon"],
+    # lyrics, settled words set again in clean type
+    "lyrics-retype": _LEAD + ["lexicon", "retype"],
+}
+DEFAULT_PRESET = "lead-sheet"
+
+
+def resolve_steps(preset: str | None, steps: str | None) -> list[str]:
+    """The steps to run, in pipeline order: --steps when given (argparse
+    keeps it and an explicit --preset apart), else the preset.
+
+    --steps lists steps explicitly (custom) and nothing is implied: a step
+    whose prerequisite is missing is an error, not a silent addition."""
+    if steps is None:
+        return list(PRESETS[preset or DEFAULT_PRESET])
+    names = [t.strip().lower() for t in steps.split(",") if t.strip()]
+    bad = [t for t in names if t not in STEP_ORDER]
+    if bad:
+        raise ValueError(f"unknown step(s) {', '.join(bad)}; choose from {', '.join(STEP_ORDER)}")
+    if len(set(names)) != len(names):
+        raise ValueError("--steps lists a step twice")
+    for t in names:
+        need = STEP_NEEDS.get(t)
+        if need and need not in names:
+            raise ValueError(f"step '{t}' needs step '{need}'")
+    ordered = [t for t in STEP_ORDER if t in names]
+    if ordered != names:
+        print("note: steps run in pipeline order: " + ",".join(ordered))
+    return ordered
+
+
+def step_config(steps, vectorize: bool, args) -> dict:
+    """process_raster settings for a set of steps."""
+    on = set(steps)
+    mode = args.mode
+    if "bw" not in on and mode in ("auto", "bw"):
+        mode = "gray"    # 1-bit is a step of its own
+    return dict(mode=mode, stroke_boost=args.stroke_boost if "thin" in on else 0.0,
+                enhance=dict(staff="staff" in on, symbols="symbols" in on,
+                             symbols_chords="chords" in on, lexicon="lexicon" in on,
+                             retype="retype" in on, vectorize=vectorize,
+                             flatten="cleanup" in on, levels="cleanup" in on))
+
+
 LABEL_RESERVE_IN = 0.22   # extra top margin on stage pages for the label
 
 
+def stage_list(steps, vectorize: bool) -> list[tuple[str, list[str] | None, bool]]:
+    """(label, steps so far, vectorize) per sheet: the original, then crop
+    and fit alone, then one sheet per selected step, then tracing."""
+    out = [("Original PDF page, scaled to fit (no processing)", None, False),
+           ("Crop to content + fit + Lanczos upsample (no cleanup)", [], False)]
+    for i, t in enumerate(steps):
+        out.append(("+ " + STEP_LABEL[t], steps[:i + 1], False))
+    if vectorize:
+        out.append(("+ vector tracing", list(steps), True))
+    return out
+
+
 def write_stages(args, src_doc, pno, src, crop, print_ppi, kind, aspect, paper_in, margin_in):
-    """One PDF per source page: a sheet per cumulative enhancement stage, labeled."""
+    """One PDF per source page: a sheet per cumulative step of the selected
+    processing, labeled."""
     stem = re.sub(r"\.pdf$", "", args.output, flags=re.I)
     path = f"{stem}_p{pno + 1:04d}_stages.pdf"
     w_in, h_in = paper_in
@@ -669,10 +725,11 @@ def write_stages(args, src_doc, pno, src, crop, print_ppi, kind, aspect, paper_i
     size = (max(1, round(rect.width / PT_PER_IN * args.dpi)),
             max(1, round(rect.height / PT_PER_IN * args.dpi)))
     doc = pymupdf.open()
-    n = len(STAGES) - 1
-    for i, (label, cfg) in enumerate(STAGES):
+    stages = stage_list(args.step_list, args.vectorize)
+    n = len(stages) - 1
+    for i, (label, steps, vec) in enumerate(stages):
         page = doc.new_page(width=sheet[0], height=sheet[1])
-        if cfg is None:
+        if steps is None:
             # the source page as it displays, fitted to the printable area
             src_rect = src_doc[pno].rect
             k = min((sheet[0] - 2 * margin_in * 72) / src_rect.width,
@@ -683,14 +740,9 @@ def write_stages(args, src_doc, pno, src, crop, print_ppi, kind, aspect, paper_i
             page.show_pdf_page(pymupdf.Rect(x0, y0, x0 + w, y0 + h), src_doc, pno)
             detail = "source page"
         else:
-            enh = Enhance(staff=cfg.get("staff", False), staff_weight=args.staff_weight,
-                          symbols=cfg.get("symbols", False),
-                          symbols_chords=args.symbols_chords,
-                          lexicon=cfg.get("lexicon", False),
-                          retype=cfg.get("retype", False),
-                          vectorize=cfg.get("vectorize", False),
-                          flatten=cfg["flatten"], levels=cfg["levels"],
-                          page_label=f"p{pno + 1:04d}")
+            cfg = step_config(steps, vec, args)
+            enh = Enhance(staff_weight=args.staff_weight, page_label=f"p{pno + 1:04d}",
+                          **cfg["enhance"])
             detail = place_raster(page, rect, size, crop, print_ppi, kind, args, enh,
                                   mode=cfg["mode"], sharpen=0.0,
                                   stroke_boost=cfg["stroke_boost"])
@@ -699,22 +751,24 @@ def write_stages(args, src_doc, pno, src, crop, print_ppi, kind, aspect, paper_i
                          fontname="helv", color=(0, 0, 0))
         print(f"page {pno + 1} stage {i}: {detail}")
     doc.save(path, garbage=3, deflate=True)
-    print(f"wrote {path}: {len(STAGES)} stages")
+    print(f"wrote {path}: {len(stages)} stages")
 
 
 def optimize(args: argparse.Namespace) -> int:
     paper_in = parse_paper(args.paper)
     margin_in = parse_length(args.margin)
     pad_in = parse_length(args.pad)
+    if getattr(args, "step_list", None) is None:
+        args.step_list = resolve_steps(args.preset, args.steps)
 
-    if args.lexicon or args.retype or args.stages:
+    if "lexicon" in args.step_list:
         import lexicon
         try:
             lexicon.tesseract_exe()
             lexicon.load_lexicon()
         except lexicon.MissingDependency as e:
-            what = "--lexicon" if args.lexicon else "--stages (it includes the word-list stage)"
-            raise SystemExit(f"{what}: {e}")
+            raise SystemExit(f"steps {','.join(args.step_list)} include the word-frequency "
+                             f"guard (OCR): {e}")
 
     src_doc = pymupdf.open(args.input)
     pages = parse_pages(args.pages, src_doc.page_count)
@@ -789,12 +843,9 @@ def optimize(args: argparse.Namespace) -> int:
                     crop = crop.resize(size, Image.LANCZOS)
                 print_ppi = args.dpi
                 source_px = f"rendered {crop.width}x{crop.height}"
-            enhance = Enhance(staff=args.staff, staff_weight=args.staff_weight,
-                              symbols=args.symbols or args.lexicon or args.retype,
-                              symbols_chords=args.symbols_chords,
-                              lexicon=args.lexicon or args.retype, retype=args.retype,
-                              vectorize=args.vectorize, debug_dir=args.debug_dir,
-                              page_label=f"p{pno + 1:04d}")
+            cfg = step_config(args.step_list, args.vectorize, args)
+            enhance = Enhance(staff_weight=args.staff_weight, debug_dir=args.debug_dir,
+                              page_label=f"p{pno + 1:04d}", **cfg["enhance"])
             if args.stages:
                 if src.kind != "image":
                     print(f"page {pno + 1}: --stages needs a scanned (image) page; skipped")
@@ -803,7 +854,8 @@ def optimize(args: argparse.Namespace) -> int:
                                  paper_in, margin_in)
                 continue
             detail = (f"{source_px} -> {size[0]}x{size[1]} @ {args.dpi} dpi, "
-                      + place_raster(out_page, rect, size, crop, print_ppi, kind, args, enhance))
+                      + place_raster(out_page, rect, size, crop, print_ppi, kind, args, enhance,
+                                     mode=cfg["mode"], stroke_boost=cfg["stroke_boost"]))
 
         print(f"page {pno + 1}: {src.kind} source, {kind}; {layout.orientation} "
               f"{layout.sheet[0] / PT_PER_IN:.2f}x{layout.sheet[1] / PT_PER_IN:.2f} in, "
@@ -850,31 +902,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stroke-boost", type=float, default=3.0,
                    help="line art: darken thin strokes lightened by blur (staff lines), 0 disables")
     p.add_argument("--sharpen", type=float, default=1.0, help="unsharp-mask strength, 0 disables")
-    g = p.add_argument_group("content-aware enhancement (1-bit line art)")
-    g.add_argument("--no-staff", dest="staff", action="store_false",
-                   help="do not redraw staff lines and barlines")
+    g = p.add_argument_group(
+        "processing (scanned pages; vector pages are placed as they are)",
+        "Pick one preset, or list steps yourself with --steps. Presets:  "
+        "lead-sheet: cleanup,thin,bw,staff,symbols -- lead sheets without lyrics (default).  "
+        "lyrics: lead-sheet + lexicon -- OCR and word frequencies keep symbol averaging "
+        "from merging different letters; lyrics stay as scanned.  "
+        "lyrics-retype: lyrics + retype -- settled lyric words set again in clean type.  "
+        "--vectorize/--no-vectorize works with any choice.")
+    sel = g.add_mutually_exclusive_group()
+    sel.add_argument("--preset", choices=list(PRESETS), default=DEFAULT_PRESET,
+                     help="named set of steps")
+    sel.add_argument("--steps",
+                     help="custom: comma-separated steps from " + ",".join(STEP_ORDER)
+                          + "; run in that pipeline order; prerequisites must be listed "
+                          "(staff/symbols need bw, chords and lexicon need symbols, retype "
+                          "needs lexicon)")
+    g.add_argument("--vectorize", action=argparse.BooleanOptionalAction, default=True,
+                   help="trace the final 1-bit bitmap to vector outlines (potrace if "
+                        "installed, else the slower pure-Python potracer)")
     g.add_argument("--staff-weight", type=float, default=1.0,
                    help="redrawn staff-line thickness relative to the measured one")
-    g.add_argument("--symbols", action="store_true",
-                   help="average repeated symbols (lyrics, noteheads, accidentals) for "
-                        "sharper glyphs; check the debug overlay before trusting it")
-    g.add_argument("--symbols-chords", action="store_true",
-                   help="with --symbols, also average in the chord-symbol zone above "
-                        "each staff (excluded by default: 7 vs 9 matters)")
-    g.add_argument("--lexicon", action="store_true",
-                   help="implies --symbols: OCR the page (Tesseract) and weigh readings by "
-                        "English word frequency (wordfreq); marks confirmed as different "
-                        "letters are never averaged together. Needs ./install_deps.sh")
-    g.add_argument("--retype", action="store_true",
-                   help="implies --lexicon: set lyric words again in clean Courier Bold where "
-                        "every letter is settled by its shape group and word frequencies; "
-                        "other words stay as scanned")
-    g.add_argument("--vectorize", action="store_true",
-                   help="trace the final bitmap to vector outlines (uses the potrace "
-                        "command if installed, else the slower pure-Python potracer)")
     p.add_argument("--stages", action="store_true",
                    help="instead of one output, write <output>_pNNNN_stages.pdf per page: "
-                        "one labeled sheet per cumulative enhancement step, for print comparison")
+                        "the original, then one labeled sheet per cumulative step of the "
+                        "selected processing, for print comparison")
     p.add_argument("--debug-dir", help="write detection overlays here")
     return p
 
@@ -886,6 +938,10 @@ def main(argv: list[str] | None = None) -> int:
         args.output = f"{stem}_{args.paper.lower().replace(' ', '')}.pdf"
     if not 0 < args.threshold < 1 or not 0 < args.white <= 1:
         raise SystemExit("--threshold and --white must be between 0 and 1")
+    try:
+        args.step_list = resolve_steps(args.preset, args.steps)
+    except ValueError as e:
+        raise SystemExit(f"error: {e}")
     try:
         return optimize(args)
     except ValueError as e:
