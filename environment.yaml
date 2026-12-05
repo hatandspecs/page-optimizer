@@ -1,0 +1,17 @@
+# Reproduce with:  conda env create -f environment.yaml
+name: page-optimizer
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pymupdf      # PDF read, render, image extraction, PDF writing
+  - pillow       # Lanczos resampling, unsharp mask, PNG/JPEG encoding
+  - numpy
+  - scipy        # ndimage: morphology, labeling, filters, shifts
+  - pip
+  - pip:
+      - potracer   # pure-Python potrace for --vectorize; the potrace command,
+                   # if installed (not on conda-forge; `sudo dnf install potrace`),
+                   # is used instead and is ~30x faster
+      - wordfreq   # --lexicon: English word frequencies (code Apache-2.0,
+                   # data CC-BY-SA 4.0; used locally, not redistributed)
