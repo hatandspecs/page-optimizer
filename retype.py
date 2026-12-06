@@ -73,6 +73,7 @@ DESCENDERS = set("gjpqy")
 ADVANCE = 0.6            # Courier advance width, em
 SCALE_RANGE = (0.7, 1.3) # horizontal stretch outside this means the mapping is wrong
 XH_RANGE = (0.75, 1.33)  # x-height letters, relative to the page's lyric x-height
+DESCENT_RANGE = (0.15, 0.25)  # below baseline, x-heights: least for g/j/p/q/y, most for others
 TALL_RANGE = (1.0, 1.9)  # capitals, ascenders, descenders, and i/j (the dot blurs onto the stem)
 
 
@@ -103,12 +104,12 @@ def _ink_box(ch: str) -> tuple[float, float, float, float]:
             (250 - ys.min()) / fs, (250 - ys.max() - 1) / fs)
 
 
-def _lyric_words(words, staff_res, shape):
+def _lyric_words(words, staff_res, shape, chord_zone=True):
     """OCR words in the band just under a staff, outside the chord zone."""
     if not staff_res:
         return []
     import symbols
-    zone = symbols._chord_zone(staff_res, *shape)
+    zone = symbols._chord_zone(staff_res, *shape) if chord_zone else None
     out = []
     for w in words:
         # Chord symbols sit inside the zone; lyric descenders only dip into
@@ -141,11 +142,15 @@ class Plan:
                 f"{self.nchanged} letters differ from OCR's reading; the rest left as scanned")
 
 
-def plan(lab: np.ndarray, clusters, words, staff_res, lex=None) -> Plan:
-    """Decide which lyric words to retype, and how."""
+def plan(lab: np.ndarray, clusters, words, staff_res, lex=None, chord_zone=True) -> Plan:
+    """Decide which lyric words to retype, and how. With chord_zone False
+    (the "chords" step), words above a staff are candidates too: a
+    piano-vocal score has no chord symbols, and its lyrics sit in what
+    would be the chord zone of the piano staff below them."""
     lex = lex or lexicon.load_lexicon()
     words = lexicon.join_hyphenated(
-        _lyric_words(lexicon.off_staff(words, staff_res), staff_res, lab.shape))
+        _lyric_words(lexicon.off_staff(words, staff_res), staff_res, lab.shape, chord_zone))
+    starts = _sentence_starts(words)
     objs = ndimage.find_objects(lab)
     areas = np.bincount(lab.ravel())
     group_of: dict[int, int] = {}
@@ -307,7 +312,12 @@ def plan(lab: np.ndarray, clusters, words, staff_res, lex=None) -> Plan:
         xheight = float(np.median(xh))
         size = xheight / _ink_box("x")[2]
         for w, pos, final, brk in chosen:
-            why = _size_check(pos, final, ext, xheight)
+            caps = frozenset()
+            if id(w) in starts:
+                first = next(((ch, comp) for _, ch, comp, _ in pos if ch.isalpha()), None)
+                if first and first[0].isupper() and first[1] is not None:
+                    caps = frozenset([first[1]])
+            why = _size_check(pos, final, ext, xheight, caps)
             # baseline: bottoms of marks with no descender (a run counts if
             # none of its letters has one)
             desc = {comp for (key, ch, comp, _), f in zip(pos, final) if f in DESCENDERS}
@@ -315,7 +325,9 @@ def plan(lab: np.ndarray, clusters, words, staff_res, lex=None) -> Plan:
                        if comp is not None and comp not in desc]
             if why is None and not bottoms:
                 why = "no baseline"
-            segs = [] if why else _segments(w, pos, final, ext, xheight, brk)
+            if why is None:
+                why = _descender_check(pos, final, ext, xheight, float(np.median(bottoms)), caps)
+            segs = [] if why else _segments(w, pos, final, ext, xheight, brk, caps)
             out = []
             for seg in segs:
                 txt = "".join(o for o, _ in seg)
@@ -337,24 +349,52 @@ def plan(lab: np.ndarray, clusters, words, staff_res, lex=None) -> Plan:
             for (key, ch, comp, _), f in zip(pos, final):
                 if comp is not None:
                     erase.add(comp)
-                    nchanged += _cased(f, ch, comp, ext, xheight) != ch
+                    nchanged += _cased(f, ch, comp, ext, xheight, caps) != ch
     return Plan(glyphs, erase, len(entries), nretyped, nchanged, rejected)
 
 
-def _cased(f, ch, comp, ext, xheight) -> str:
+def _sentence_starts(words) -> set[int]:
+    """ids of words that start a lyric line or follow ".", "!" or "?".
+    Rows are grouped by vertical overlap, as in lexicon.join_hyphenated."""
+    rows: list[list] = []
+    for w in sorted(words, key=lambda w: (w.box[1] + w.box[3]) / 2):
+        cy, h = (w.box[1] + w.box[3]) / 2, w.box[3] - w.box[1]
+        for r in rows:
+            top = min(v.box[1] for v in r)
+            bot = max(v.box[3] for v in r)
+            if top - 0.3 * h <= cy <= bot + 0.3 * h:
+                r.append(w)
+                break
+        else:
+            rows.append([w])
+    out = set()
+    for r in rows:
+        r.sort(key=lambda w: w.box[0])
+        for k, w in enumerate(r):
+            if k == 0 or r[k - 1].text.rstrip("\"'\u201d\u2019)]").endswith((".", "!", "?")):
+                out.add(id(w))
+    return out
+
+
+def _cased(f, ch, comp, ext, xheight, caps=frozenset()) -> str:
     """The letter as printed: OCR's case, except that a letter OCR read as a
     capital becomes lowercase when its mark is only x-height tall, since every
     capital is taller ("that We", "Man-y" in the scan are "that we",
     "man-y"). Height never makes a capital: a tall "x" is a misread ("flakes"
-    read as "flaxes"), and the size check must reject it."""
-    if ch.isupper() and comp is not None:
+    read as "flaxes"), and the size check must reject it.
+
+    Marks in `caps` keep OCR's capital whatever their height: the first
+    letter of a word that starts a lyric line or a sentence. This face's
+    blurred capital W measures under 1.15 x-heights, and "We wish you" was
+    printed "we wish you"."""
+    if ch.isupper() and comp is not None and comp not in caps:
         y0, y1, _, _ = ext(comp)
         if (y1 - y0) / xheight < 1.15:
             return f
     return f.upper() if ch.isupper() else f
 
 
-def _size_check(pos, final, ext, xheight) -> str | None:
+def _size_check(pos, final, ext, xheight, caps=frozenset()) -> str | None:
     """Every mark must be the height its letter has at lyric size."""
     for (key, ch, comp, _), f in zip(pos, final):
         if comp is None:
@@ -363,7 +403,7 @@ def _size_check(pos, final, ext, xheight) -> str | None:
         r = (y1 - y0) / xheight
         if key[0] == "r":
             lo, hi = XH_RANGE[0], TALL_RANGE[1]
-        elif f in X_LETTERS and _cased(f, ch, comp, ext, xheight).islower():
+        elif f in X_LETTERS and _cased(f, ch, comp, ext, xheight, caps).islower():
             lo, hi = XH_RANGE
         else:
             lo, hi = TALL_RANGE
@@ -372,7 +412,28 @@ def _size_check(pos, final, ext, xheight) -> str | None:
     return None
 
 
-def _segments(w, pos, final, ext, xheight, brk=0):
+def _descender_check(pos, final, ext, xheight, baseline, caps=frozenset()) -> str | None:
+    """A letter's mark reaches below the baseline exactly when the letter has
+    a descender. OCR read a blurred "jin-gle" as "Sin-gle", a common word, and
+    J/S is not a confusable pair, so only the mark's depth gives it away."""
+    for (key, ch, comp, _), f in zip(pos, final):
+        if comp is None or key[0] == "r" or not f.isalpha():
+            continue
+        drop = (ext(comp)[1] - baseline) / xheight
+        if _cased(f, ch, comp, ext, xheight, caps).isupper():
+            # capitals sit on the baseline ("Jack", "Yule"), except that a
+            # typewriter J or Q may dip; only a deep mark is wrong for the rest
+            if f not in "jq" and drop > DESCENT_RANGE[1]:
+                return f"'{ch}' sits over a mark that drops below the baseline"
+            continue
+        if f in DESCENDERS and drop < DESCENT_RANGE[0]:
+            return f"'{ch}' has no descender under it"
+        if f not in DESCENDERS and drop > DESCENT_RANGE[1]:
+            return f"'{ch}' sits over a mark that drops below the baseline"
+    return None
+
+
+def _segments(w, pos, final, ext, xheight, brk=0, caps=frozenset()):
     """Split a word into runs of retyped letters: a letter with no mark (an
     apostrophe), a gap wider than half an x-height (a hyphen), or the break
     between two words OCR ran together (position `brk`) ends a run. Letters
@@ -382,7 +443,7 @@ def _segments(w, pos, final, ext, xheight, brk=0):
         if brk and j == brk and cur and comp != last:
             segs.append(cur)
             cur, last = [], None
-        out = _cased(f, ch, comp, ext, xheight)
+        out = _cased(f, ch, comp, ext, xheight, caps)
         if comp is None:
             if cur:
                 segs.append(cur)
@@ -398,11 +459,17 @@ def _segments(w, pos, final, ext, xheight, brk=0):
     return segs
 
 
+SINGLE_LETTER_WORDS = {"a", "i", "o"}
 SHORT_ZIPF = 4.0         # a word of 3 letters or fewer must be this common ("ey" is not)
 PIECE_ZIPF = 3.0         # each piece of a run-together pair must be this common ("es" is 2.5)
 
 
 def _is_word(lex, s: str, floor: float = lexicon.MIN_ZIPF) -> bool:
+    if len(s) == 1:
+        # wordfreq counts stray letters ("d" 4.6) as common tokens; a lyric
+        # word of one letter is one of these. OCR read a lone "I" as "bd",
+        # the extra "b" was trimmed, and "d" was printed for "I".
+        return s in SINGLE_LETTER_WORDS
     return lex.freq(s) >= (max(floor, SHORT_ZIPF) if len(s) <= 3 else floor)
 
 

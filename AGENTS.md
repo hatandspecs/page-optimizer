@@ -11,6 +11,13 @@ type), `vectorize.py` (potrace outlines). Processing is chosen with
 `test_page_optimizer.py`. Intended use: the user's own purchased or scanned
 Real Books and similar lead sheets.
 
+A separate pipeline, `synthetic_scan.py`, makes test input with known
+content: `retext.py` retypes public-domain engraved lead sheets as typed and
+hand-lettered ones, `scanmodel.py` degrades them into simulated scans, and
+`scanmeasure.py` plus `calibrate` fit the model to real scans
+(`scan_profiles/*.json`). It does not touch the reconstruction pipeline.
+Tests in `test_synthetic_scan.py`.
+
 ## Start here
 
 | Read | For |
@@ -19,6 +26,8 @@ Real Books and similar lead sheets.
 | `page_optimizer.py` module docstring | The pipeline in five steps, plus the music modules |
 | `staff.py`, `symbols.py`, `vectorize.py` docstrings | Each method and its safeguards |
 | `test_page_optimizer.py` | What is verified, on synthetic PDFs |
+| README "Synthetic test scans" | The scan model, measurement, calibration, the included profile |
+| `scanmodel.py`, `scanmeasure.py`, `retext.py` docstrings | Each stage of the synthetic pipeline |
 
 ## Environment
 
@@ -182,6 +191,50 @@ Music modules (all found on 2026-12-05):
   are image (y down). Outlines and holes alternate: fill even-odd.
 - **Pillow rounds line endpoints to whole pixels**, so a synthetic staff with
   a 1.96 px rise draws flat. The test fixture uses a whole-pixel rise.
+
+### Synthetic scans
+
+- **Source: The Public Domain Song Anthology** (Berger and Israels, Aperio
+  2020, CC0 1.0, https://doi.org/10.32881/book2), at
+  `~/Downloads/IMSLP726114_-_The_Public_Domain_Song_Anthology_Berger_David_-_Complete_Book.pdf`.
+  PDF page = song page + 20. The examples are PDF 189 (Jingle Bells) and
+  28 (Alexander's Ragtime Band). Lyrics are `PlantinMTStd-Regular`, chords
+  `OpusChordsStd` (two rows, 10.2 pt jazz and 11.9 pt simple, both kept),
+  noteheads `OpusStd` (glyphs œ ˙ w). Chord glyph codes: `¨` flat after the
+  root, `€` flat in an extension, `‹` minor, `º` diminished.
+- **Redaction removes noteheads.** The music font's glyph boxes reach
+  into the lyric and chord lines, so any redaction rectangle there takes
+  19 to 27 noteheads per page. `retext.strip_text` deletes only the
+  text-showing operators of the named fonts, through a content-stream
+  tokenizer (`_content_ops`); `retext_page` raises if any other span is
+  lost. An earlier line-based filter worked on the anthology only because
+  it puts one operator per line.
+- **Retype failed on the anthology's proportional lyrics** ("now" for
+  "snow", "te" for "the"), which is why `retext` exists: the pipeline is
+  built for monospace typed lyrics, and the test input is made to match
+  rather than the pipeline made to handle more varied input. That was the
+  user's call (2026-12-05).
+- **The reference book's JPEG density tag says 100 ppi**, which would make
+  its pages 12.75 in wide. `scanmeasure.reference_page` ignores it and
+  assumes the scan covers a sheet the size of the PDF page (150 ppi there).
+- **The reference PDF shows each scan inside a 72-540 x 72-720 pt box**
+  on a letter page, which gives the wide margins and the 6.5% squeeze. The
+  synthetic pages copy it (`Layout.display_box_pt`), so page-optimizer
+  meets them exactly as it meets the book. Staves span 103 to 487 pt on
+  both.
+- **Edge spread needs paper 3 to 6 px beyond the crossing**, not 1 to 4:
+  at sigma 1.4 px the nearer window is still at 233 gray and every edge is
+  rejected (caught by `test_edge_width_recovers_blur`).
+- **Dust: the reference has essentially no isolated marks under 10 px**
+  (0 to 2 per page); its 6 to 18 marks of 10 to 30 px are punctuation and
+  dots. The first synthetic pages had about 15 tiny specks each and read as
+  overdone to the user.
+- **Calibration takes 30 to 60 minutes** (Nelder-Mead, about 120 trials,
+  each degrading and measuring four strips). The round-trip test takes
+  about 4 minutes and runs only with `PAGE_OPTIMIZER_SLOW=1`.
+- **Profiles hold measurements only**, never image content from the
+  reference, so they can be committed. `fakebook_150ppi.json` does not
+  name the publisher; the user does not want it named in the article.
 
 ## Where it stands (2026-12-05)
 

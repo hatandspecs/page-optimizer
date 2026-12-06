@@ -363,7 +363,8 @@ def _bw_staff_symbols(clean, src_ppi, size, fx, fy, threshold, dpi, enhance, up=
         stats.append(symmod.consolidate(ink, up, dpi, staff_res, enhance, threshold, ctx))
         if enhance.retype and ctx.get("words") is not None:
             import retype
-            pl = retype.plan(ctx["lab"], ctx["clusters"], ctx["words"], staff_res)
+            pl = retype.plan(ctx["lab"], ctx["clusters"], ctx["words"], staff_res,
+                             chord_zone=not enhance.symbols_chords)
             retype.erase_marks(ink, ctx["lab"], pl.erase, ctx["erode"] + 2)
             glyphs = pl.glyphs
             stats.append(pl.summary())

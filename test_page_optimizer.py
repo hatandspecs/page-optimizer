@@ -611,6 +611,25 @@ class Retype(unittest.TestCase):
         self.assertFalse(self.R._is_words(self.lex, "lotses"), "rare piece 'es' accepted")
         self.assertFalse(self.R._is_words(self.lex, "tho" + "x"))
 
+    def test_one_letter_words(self):
+        lex = self.L.Lexicon(lambda w: {"d": 4.6, "a": 7.4, "i": 7.0}.get(w, 0.0))
+        self.assertTrue(self.R._is_word(lex, "a"))
+        self.assertTrue(self.R._is_word(lex, "i"))
+        self.assertFalse(self.R._is_word(lex, "d"), "stray letter accepted as a word")
+
+    def test_descender_check(self):
+        # marks as (top, bottom, left, right); x-height 20, baseline at 100
+        marks = {1: (80, 100, 0, 20), 2: (75, 112, 30, 50), 3: (70, 100, 60, 80)}
+        ext = marks.__getitem__
+        pos = lambda chs: [(("m", c), ch, c, 0) for c, ch in zip((1, 2, 3), chs)]
+        chk = lambda chs, final: self.R._descender_check(pos(chs), final, ext, 20.0, 100.0)
+        self.assertIsNone(chk("ojl", "ojl"))        # j over the deep mark
+        self.assertIn("drops below", chk("osl", "osl"))   # s over the deep mark
+        self.assertIn("drops below", chk("oSl", "osl"))   # capital S too
+        self.assertIn("no descender", chk("ojj", "ojj"))  # second j over a mark on the line
+        self.assertIsNone(chk("oJl", "ojl"))        # capital J may dip
+        self.assertIsNone(chk("ljY", "ljy"))        # capital Y, a tall mark on the line
+
     def _page(self, readings):
         """One mark per letter, 22 px wide at a 26 px pitch (Courier's
         proportions), x-height 20 px; words 40 px apart.

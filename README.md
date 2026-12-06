@@ -107,6 +107,26 @@ page 46: image source, lineart; portrait 8.50x11.00 in, content 7.08x10.50 in (1
   note: PDF displays the scan squeezed 6.5% horizontally; using the scan's native aspect (--source render keeps the displayed shape)
 ```
 
+## Example
+
+A public-domain test page before and after `--preset lyrics-retype`. The
+input is a simulated scan of Jingle Bells from *The Public Domain Song
+Anthology*, rewritten as a typed lead sheet and degraded to match a scanned
+fake book; [Synthetic test scans](#synthetic-test-scans-a-forward-model-of-the-scanner)
+describes how it is made.
+
+![Synthetic scan of Jingle Bells and the processed page](docs/images/full_jingle_bells.png)
+
+One region through the steps, from the stage sheets `--stages` writes:
+
+![One system of Jingle Bells after each processing step](docs/images/stages.png)
+
+On the two test songs the pipeline redrew all 16 staves and set 66 of 95
+lyric words in clean type on Jingle Bells and 98 of 110 on Alexander's
+Ragtime Band. Reading every line found one wrong word on each page, both
+retyped: "fan" for "fun" and "Ban" for "man". The other words left as
+scanned are the ones the retype checks rejected.
+
 ## How it works
 
 **1. Acquire.** Each page is read from the best source available.
@@ -431,7 +451,7 @@ rows and the strips are traced in parallel. File size grows from about
 ## Tests
 
 ```bash
-python -m unittest -v test_page_optimizer
+python -m unittest -v test_page_optimizer test_synthetic_scan
 ```
 
 The suite builds synthetic PDFs that cover each source path: a scan placed
@@ -461,6 +481,17 @@ bottom. They check:
 - tracing strips cut only at blank rows;
 - an end-to-end run with every option turned on.
 
+`test_synthetic_scan.py` covers the scan model (point spread moments, halo
+conserving ink, tone curve, profile round trip, layout and display box),
+measurement (edge width recovering a known blur, isolated marks),
+`retext` (text deleted by font only, placement), and `seams.py` on a
+two-staff test page: barlines found, staff lines and beams classed as
+stretchable and stems as rigid, no seam crossing a rigid mark, a pair
+separated with staff length kept, staff lines and beams unbroken after
+rebuilding, and a moved measure landing on the next staff with both staves
+at their length. The suite is 70 tests, one of them slow and skipped by
+default.
+
 ## Validation on a real book
 
 On 2026-12-05 the script was validated on PDF pages 46 and 47 of a scanned
@@ -469,3 +500,295 @@ four target sizes. The content filled the printable height on letter (1.31x
 enlargement) and A4 (1.40x). On half-letter and A5 the content was reduced
 slightly (0.92 to 0.98x) to fill the sheet width. Staves were continuous,
 lyrics stayed legible, and the light smudges on page 47 were removed.
+
+## Synthetic test scans: a forward model of the scanner
+
+A second pipeline makes test input with a known answer: clean public-domain
+lead sheets rewritten as typed ones and degraded into simulated scans by a
+model of the scanner, with the model's parameters fitted to real scans. It
+does not import or change the reconstruction pipeline.
+
+Two reasons for it:
+
+- **Experiments without copyright limits.** The only scans worth testing on
+  are of copyrighted books, which cannot be shown or shared. A synthetic page
+  from a public-domain source can be published at every stage, compared word
+  for word with the page it came from, and degraded in new ways on purpose:
+  more blur, a different tone curve, skew, bleed-through, a curved page.
+- **The degradation side is the more interesting problem.** Fitting a
+  forward model to a scanner uses image science (edge, line and point spread
+  functions read from incidental features of the music), computer vision
+  (finding where an engraving can be respaced without cutting a symbol), and
+  optimization (isotonic regression, a quadratic and a linear program per
+  staff, and a simulation fit by Nelder-Mead). The enhancement pipeline uses
+  less of each.
+
+| Module | Does |
+|---|---|
+| `retext.py` | Rewrites a typeset lead sheet as a typed and hand-lettered one |
+| `seams.py` | Respaces the engraving so typed lyrics fit under their notes, moving a measure to the next staff where needed |
+| `scanmodel.py` | The scan model: layout, point spread, sampling, noise, tone curve, dust, JPEG, display box |
+| `scanmeasure.py` | Measures a scan: spread profiles, tone, noise, dust, layout, JPEG table |
+| `synthetic_scan.py` | Command line: `retext`, `degrade`, `examples`, `measure`, `calibrate`, `check` |
+| `scan_profiles/*.json` | Calibrated parameters, with the reference's measurements kept for `check` |
+| `docs/make_figures.py` | Rebuilds every figure in this README from the anthology alone |
+
+### Source pages
+
+The test songs come from *The Public Domain Song Anthology* (David Berger
+and Chuck Israels, Aperio Press 2020, https://doi.org/10.32881/book2). The
+book states that its original songs are free of copyright in the United
+States and dedicates its new material to the public domain under CC0 1.0. It
+is a free download at the DOI and on IMSLP, and it is not in this
+repository. The examples use Jingle Bells (1857) and Alexander's Ragtime
+Band (1911), anthology PDF pages 189 and 28.
+
+### Rewriting the pages as a typed lead sheet (`retext.py`)
+
+The anthology is engraved, with lyrics in a proportional serif.
+page-optimizer is built for typed lyrics and hand-lettered chords, and
+`retype` assumes a monospace face. On the engraved pages it set 1 of 55
+words in type on Jingle Bells and 24 of 110 on Alexander's Ragtime Band, and
+printed "plea" for "play". `retext` rewrites the input into the kind of page
+the pipeline is for, rather than widening the pipeline:
+
+- **Lyric and chord text is deleted from the content stream**, by font. Only
+  the text-showing operators of the lyric and chord fonts go. Redaction would
+  also remove noteheads, because the music font's glyph boxes reach down into
+  the lyric line.
+- **Lyrics are typed in Courier 10 Pitch** at the reference's typewriter
+  pitch, one key at a time, each syllable centered where the engraved
+  syllable was (trailing punctuation excluded). `--pitch-px 11.5` is the
+  fake book's measured pitch in scan pixels; the profile's layout scale turns
+  it into a type size on the clean page, 9.22 pt for both songs.
+- **Every letter in a row shares one baseline.** Each key gets a small
+  horizontal position error (0.05 pt) but no vertical one: a per-key vertical
+  error, rasterized, puts neighboring letters on different pixel rows and
+  reads as a wavy line.
+- **Letter weight is fitted to the reference.** Each key is drawn with a
+  signed outline stroke, black to thicken and white to thin, of
+  `STRIKE` = -0.055 pt with 0.05 pt of key-to-key variation. Courier's
+  horizontal strokes are heavier relative to its verticals than the
+  typewriter's, so no uniform stroke matches both; this value splits the
+  difference (table under [The included profile](#the-included-profile)).
+- **Chord symbols are rewritten in MuseJazz Text**, left-aligned where they
+  stood, with extensions small and raised, and a little tilt and size
+  variation.
+
+### Respacing the engraving (`seams.py`)
+
+Typed lyrics at the fake book's pitch are wider than the engraved ones.
+Placed on the engraved spacing, the least-squares placement moves syllables
+up to 34 pt from their notes on Alexander's Ragtime Band. `seams.py` makes room the way an arranger retyping the
+sheet would, by spreading the notes, using a kind of inverse seam carving on
+the vector page.
+
+![Alexander's Ragtime Band, engraved and respaced](docs/images/respace.png)
+
+1. **Seams.** In each staff's band (from halfway to the staff above to
+   halfway to the one below), a seam is a vertical gap that no rigid mark
+   crosses. Rigid marks are noteheads, stems, ledger lines, accidentals,
+   rests, clefs, ties, slurs, barlines and all remaining text, each padded
+   0.6 pt. Staff lines, extender lines and beams are stretchable. Beams in
+   the anthology are filled rectangles, and treating them as rigid blocked
+   nearly every seam.
+2. **Constraints.** Each pair of neighboring syllables needs its letters
+   plus a word space (or a short hyphen) between their centers, at the type
+   pitch; each pair of chord symbols on a row needs its width plus 1.5 pt.
+   A point's new position is linear in the seam widths, so each pair is one
+   linear inequality.
+3. **Solve.** Per staff, a quadratic program minimizes the sum of squared
+   width changes subject to every pair constraint and a fixed staff length.
+   A seam can grow by up to 60 pt and can shrink to 40% of its width, so
+   spacing compresses in proportion rather than closing up.
+4. **Reflow.** A linear program gives the least total width a staff needs.
+   When that exceeds its length, its last measure moves to the start of the
+   next staff, after that staff's clef and key signature, and the check
+   repeats down the page. Alexander's Ragtime Band moves one measure;
+   Jingle Bells moves none. Chords and syllables that start left of a
+   staff's first note move with that note.
+5. **Rebuild.** The page is redrawn from vertical slices of the original,
+   each shifted (and for a moved measure, lowered by one staff) without
+   being redrawn. Staff lines, extender lines and beams are drawn across each
+   seam's new width; between measures from different staves only the staff
+   lines are.
+
+Growing the staves instead of reflowing does not work with a pitch target:
+the scan model scales every page to the reference's staff length, so a
+longer staff gets smaller type, which needs more room again.
+
+| | Jingle Bells | Alexander's Ragtime Band |
+|---|---|---|
+| Type size | 9.22 pt | 9.22 pt |
+| Seams | 132 | 168 |
+| Measures moved to the next staff | 0 | 1 |
+| Syllables under a notehead | 82 | 113 |
+| Median offset from the notehead, engraved and typed | 0.79 and 0.79 pt | 0.81 and 0.81 pt |
+| Largest offset, engraved and typed | 0.99 and 0.99 pt | 2.26 and 3.81 pt |
+
+The one large offset is "Al-ex", whose syllables have a sharp between them
+and so no seam; ordinary placement moves them up to 3.0 pt.
+
+### The scan model
+
+The stages run in this order, and each is a field in the profile:
+
+1. **Layout.** The page is scaled so its staves are as long as the
+   reference's (or its staff space matches), then placed so the staves are
+   centered where the reference's are and the ink starts the same distance
+   from the top.
+2. **Rendering.** The page is rendered as ink coverage at 4x the scan
+   resolution.
+3. **Dust.** A few dark spots are added before the blur.
+4. **Point spread.** An elliptical Gaussian core (sigma_y, sigma_x) plus a
+   fraction of a wide round Gaussian halo for scanner flare.
+5. **Sampling.** Box reduction to the scan resolution.
+6. **Sensor noise.** Added before the tone curve, so it clips on paper as in
+   a real scan.
+7. **Tone curve.** Coverage below t0 is paper and coverage above t1 is full
+   ink, with a linear ramp between.
+8. **JPEG.** The reference's own luminance quantization table is used when
+   it has one.
+9. **Display.** The JPEG is placed in the reference's display box on a PDF
+   page. A scan shown inside margins, or at a different aspect, is part of
+   the input the pipeline sees.
+
+![A clean page laid out on the sheet, and its simulated scan](docs/images/scan_model.png)
+
+### Measuring a scan
+
+`scanmeasure.py` reads the blur from the music, which every lead sheet
+supplies. Edge spread functions come from the edges of solid strokes 4 to
+8 px thick, measured separately along y (beams, horizontal strokes) and x
+(vertical strokes). Each edge must be straight and square to the axis, with
+paper 3 to 6 px beyond it. Each profile is aligned on its own 50% crossing
+and averaged on a 0.1 px grid, which recovers sub-pixel shape from
+differently phased samples. The edge transition does not depend on how thick
+the stroke was, so it measures the scanner; the plateau inside the stroke
+does depend on thickness.
+
+Staff lines give a line spread profile along y, from columns where only the
+line crosses a window of half a staff space. That profile also depends on the
+engraved line width. Stems and barlines give one along x, which is reported
+but not fitted, because their width is the engraver's.
+
+It also reports solid ink and paper gray, noise, isolated marks by size, and
+staff geometry. From the PDF it reads the display box and the JPEG table. The
+scan resolution comes from `--scan-ppi`, or else from assuming the scan
+covers a sheet the size of the PDF page. The image's own density tag is not
+used: the reference book's says 100 ppi, which would make its pages 12.75 in
+wide.
+
+### Calibrating to a new reference
+
+```bash
+python synthetic_scan.py retext anthology.pdf -p 189,28 --pitch-px 11.5 -o clean.pdf
+python synthetic_scan.py measure my_scans.pdf -p 3,7,12
+python synthetic_scan.py calibrate my_scans.pdf -p 3,7,12 --clean clean.pdf \
+    -o scan_profiles/my_scans.json
+python synthetic_scan.py degrade clean.pdf --profile scan_profiles/my_scans.json -o scan.pdf
+python synthetic_scan.py check scan.pdf --profile scan_profiles/my_scans.json --plot check.png
+```
+
+`calibrate` takes layout, resolution, display box, JPEG table and noise
+directly from the measurement. It sets the dust count from isolated marks
+under 10 px; larger isolated marks are mostly punctuation and dots, so they
+are not counted as dust. It then fits the point spread and the tone curve
+(sigma_y, sigma_x, halo fraction and width, t0, t1, ink gray) by simulation.
+
+Each trial degrades two strips of every clean page and measures them with
+the same code. Nelder-Mead minimizes the RMS gray difference from the
+reference's profiles: x and y edge spread at full weight, staff-line spread
+at half weight. The reference pages should be music, with staves, beams and
+lettering, for these measurements to find enough edges. On four reference
+pages, 120 trials took 11 minutes.
+
+`check` measures a simulated scan and prints it beside the reference's
+numbers, which the profile stores, along with the RMS difference of each
+profile. `--plot` also draws the profiles; it needs matplotlib, which is not
+in `environment.yaml` (`pip install matplotlib`).
+
+`retext --pitch-px` takes the reference's lyric pitch, which `measure` does
+not read; the fake book's 11.5 px is the median spacing of neighboring
+typed letters (interquartile range 11.5 to 12.0 px, 481 pairs). `STRIKE` in
+`retext.py` is set by comparing dark-run lengths inside lyric words, read
+the same way from OCR word boxes in both scans.
+
+`test_synthetic_scan.py` checks that measurement recovers a known blur along
+x and y separately. With `PAGE_OPTIMIZER_SLOW=1` it also runs a round trip:
+a reference made with sigma_y 1.3 and sigma_x 0.9, fitted from a start of
+1.0 and 1.0, comes back within 0.2 px.
+
+### The included profile
+
+`scan_profiles/fakebook_150ppi.json` is calibrated to four pages (PDF pages
+46, 47, 128 and 218) of a scanned commercial Christmas fake book. The book
+is not distributed, and the file holds only measurements. The fit used 6,772
+edges across y, 5,630 across x, and 117,124 staff-line columns.
+
+Fitted: core sigma 1.39 px along y and 1.56 px along x, a halo of 4.1% of
+the ink with sigma 2.49 px, t0 0.015, t1 0.480, solid ink gray 22.9, noise
+5.7 gray, 0 to 3 dust spots per page.
+
+![Edge and line spread profiles, reference and synthetic](docs/images/calibration.png)
+
+| | Fake book, 4 pages | Synthetic, 2 pages |
+|---|---|---|
+| Staff length | 6.94 in | 6.94 in |
+| Staff space | 10.22 px | 9.07 px |
+| Edge, 10 to 90%, across y | 2.53 px | 2.60 px |
+| Edge, 10 to 90%, across x | 2.68 px | 2.70 px |
+| Staff line, darkest gray | 158 | 155 |
+| Staff line, full width at half depth | 3.03 px | 3.25 px |
+| Solid ink gray | 13 | 24 |
+| Noise on paper, gray | 5.7 | 4.1 |
+| Isolated marks under 10 px, per page | 0.5 | 2.0 |
+| Isolated marks of 10 to 30 px, per page | 11.2 | 11.0 |
+| Lyric pitch | 11.5 px | 11.48 px (by construction) |
+| Lyric dark run, mean, across x | 4.21 px | 4.14 px |
+| Lyric dark run, mean, across y | 4.25 px | 4.56 px |
+| Lyric ink per row per letter | 3.70 px | 3.70 px |
+
+The edge transitions agree to within 0.08 px. The profiles part more than
+1.5 px inside a stroke (RMS difference 8.3 gray across y and 9.1 across x),
+where the result depends on how thick the strokes were drawn, which is
+content rather than blur. The staff space differs because the layout
+matches staff length, and the anthology's staff space is smaller relative
+to its staff length than the fake book's.
+
+### Figures
+
+`docs/make_figures.py anthology.pdf --work DIR` rebuilds every figure in
+this README: it runs `synthetic_scan.py examples`, the `lyrics-retype`
+pipeline (and `--stages`) on both scans, and `check --plot`, then crops and
+labels. It reads no other book. Both pipelines are deterministic for a given
+seed, so the counts above repeat.
+
+## License
+
+Copyright (C) 2026 Donald Natale.
+
+page-optimizer is free software under the GNU Affero General Public License,
+version 3 or (at your option) any later version. The full text is in
+[`LICENSE`](LICENSE). It comes with no warranty.
+
+AGPL-3.0 is the license the dependencies leave room for. PyMuPDF is
+available under AGPL-3.0 (or Artifex's commercial license), and potracer
+under GPL-2.0-or-later. A program built on both and distributed is covered
+by the AGPL in any case, so the project states it directly.
+
+Not covered by this license, and not part of the repository:
+
+- **The wordfreq word-frequency data** is CC-BY-SA 4.0 (the package's code is
+  Apache-2.0). It is installed from PyPI and read locally.
+- **Tesseract** (Apache-2.0) and the **Nimbus Mono PS** font (AGPL with a
+  font-embedding exception) are system packages. The font is embedded in
+  output PDFs under that exception.
+- **Courier 10 Pitch** (Bitstream's free release, in Fedora's
+  `xorg-x11-fonts-Type1`) and **MuseJazz Text** (SIL OFL 1.1, Fedora's
+  `musejazz-text-fonts`) are system fonts used by `retext` and embedded in
+  its output. `./install_deps.sh --synthetic` installs them on Fedora.
+- **The Public Domain Song Anthology** is CC0 and is downloaded separately.
+- **Scanned books, and every PDF made from one.** `.gitignore` excludes
+  `*.pdf`. The validation book is a copyrighted publication, and its pages
+  remain copyrighted after processing.
